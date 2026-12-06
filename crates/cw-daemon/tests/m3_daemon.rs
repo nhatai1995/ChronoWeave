@@ -1,0 +1,287 @@
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use cw_core::config::CwConfig;
+use cw_core::db::{init_db, open_db, register_workspace};
+use cw_core::git::normalize_path;
+use cw_core::ipc::{pipe_full_path, DaemonRequest, DaemonResponse};
+use cw_daemon::debounce::PathDebouncer;
+use cw_daemon::run_daemon_with_shutdown;
+use tempfile::TempDir;
+use tokio::sync::watch;
+
+fn init_temp_git_repo(root: &Path) {
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/lib.rs"), "pub fn init() -> i32 { 1 }\n").unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.email", "dev@example.com"],
+        &["config", "user.name", "Dev"],
+        &["add", "."],
+        &["commit", "-m", "init"],
+    ] {
+        let out = Command::new("git").arg("-C").arg(root).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+    }
+}
+
+fn send_pipe(data_dir: &Path, req: &DaemonRequest) -> Result<DaemonResponse, String> {
+    let endpoint = pipe_full_path(data_dir);
+    let mut payload = serde_json::to_string(req).unwrap();
+    payload.push('\n');
+
+    #[cfg(windows)]
+    {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&endpoint)
+            .map_err(|e| e.to_string())?;
+        f.write_all(payload.as_bytes()).map_err(|e| e.to_string())?;
+        f.flush().map_err(|e| e.to_string())?;
+        let mut reader = BufReader::new(f);
+        let mut line = String::new();
+        reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        serde_json::from_str::<DaemonResponse>(line.trim()).map_err(|e| e.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        let mut stream =
+            std::os::unix::net::UnixStream::connect(&endpoint).map_err(|e| e.to_string())?;
+        stream
+            .write_all(payload.as_bytes())
+            .map_err(|e| e.to_string())?;
+        stream.flush().map_err(|e| e.to_string())?;
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        serde_json::from_str::<DaemonResponse>(line.trim()).map_err(|e| e.to_string())
+    }
+}
+
+#[test]
+fn path_debouncer_coalesces_and_flushes() {
+    let mut debouncer = PathDebouncer::new(Duration::from_millis(200));
+    let t0 = Instant::now();
+    debouncer.push("src/a.rs", t0);
+    debouncer.push("src/a.rs", t0 + Duration::from_millis(50));
+    debouncer.push("src/b.rs", t0 + Duration::from_millis(120));
+
+    assert!(debouncer.drain_ready(t0 + Duration::from_millis(150)).is_empty());
+    let ready = debouncer.drain_ready(t0 + Duration::from_millis(260));
+    assert_eq!(ready, vec![std::path::PathBuf::from("src/a.rs")]);
+    assert_eq!(debouncer.len(), 1);
+
+    let flushed = debouncer.flush();
+    assert_eq!(flushed, vec![std::path::PathBuf::from("src/b.rs")]);
+    assert!(debouncer.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_daemon_sddl_singleton_watcher_cmd_reconcile_and_stop() {
+    let data = TempDir::new().unwrap();
+    let repo = TempDir::new().unwrap();
+    init_temp_git_repo(repo.path());
+
+    // Pre-register workspace and create an offline file before daemon boots.
+    let db_path = data.path().join("graph.db");
+    {
+        let mut conn = open_db(&db_path).unwrap();
+        init_db(&mut conn).unwrap();
+        let norm_root = normalize_path(repo.path()).unwrap();
+        register_workspace(&mut conn, &norm_root, Some("main"), 1_780_000_000_000).unwrap();
+    }
+    fs::write(
+        repo.path().join("src/offline_before_boot.rs"),
+        "pub fn before() -> i32 { 7 }\n",
+    )
+    .unwrap();
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let data_dir_clone = data.path().to_path_buf();
+    let daemon_task = tokio::spawn(async move {
+        run_daemon_with_shutdown(
+            data_dir_clone,
+            CwConfig::default(),
+            shutdown_tx,
+            shutdown_rx,
+        )
+        .await
+    });
+
+    // Wait until pipe is live.
+    let mut ping_ok = false;
+    let mut last_err = String::new();
+    for _ in 0..40 {
+        if daemon_task.is_finished() {
+            let res = daemon_task.await.unwrap();
+            panic!("daemon_task exited early: {res:?}");
+        }
+        match send_pipe(data.path(), &DaemonRequest::Ping) {
+            Ok(resp) if resp.ok => {
+                ping_ok = true;
+                break;
+            }
+            Ok(resp) => last_err = format!("non-ok resp: {resp:?}"),
+            Err(e) => last_err = e,
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ping_ok, "daemon pipe never became ready: {last_err}");
+
+    // Verify Windows SDDL DACL + FILE_FLAG_FIRST_PIPE_INSTANCE singleton lock.
+    #[cfg(windows)]
+    {
+        let sid = cw_daemon::security::current_user_sid_string().unwrap();
+        let endpoint = pipe_full_path(data.path());
+        let sddl = cw_daemon::security::query_pipe_sddl_for_path(&endpoint).unwrap();
+        assert!(
+            sddl.contains(&sid),
+            "expected pipe SDDL `{sddl}` to restrict DACL to current user SID `{sid}`"
+        );
+        assert!(
+            !sddl.contains(";WD)") && !sddl.contains(";AU)") && !sddl.contains(";BU)"),
+            "pipe SDDL must not grant broad/remote access: `{sddl}`"
+        );
+
+        let second_bind = tokio::net::windows::named_pipe::ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&endpoint);
+        assert!(
+            second_bind.is_err(),
+            "second first_pipe_instance bind must fail to enforce singleton"
+        );
+    }
+
+    // Verify startup reconciliation captured src/offline_before_boot.rs as offline_change.
+    let mut offline_captured = false;
+    for _ in 0..30 {
+        let conn = open_db(&db_path).unwrap();
+        let cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM file_revisions WHERE rel_path = 'src/offline_before_boot.rs' AND event_kind = 'offline_change' AND source = 'daemon'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if cnt > 0 {
+            offline_captured = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(offline_captured, "daemon startup failed to reconcile offline_before_boot.rs");
+
+    // Live file watcher: write a normal file + a sensitive denylist file (.env.prod).
+    fs::write(
+        repo.path().join("src/manual_notepad.rs"),
+        "pub fn manual() -> i32 { 99 }\n",
+    )
+    .unwrap();
+    fs::write(repo.path().join(".env.prod"), "SECRET=super_hidden_value\n").unwrap();
+
+    let mut manual_captured = false;
+    for _ in 0..35 {
+        let conn = open_db(&db_path).unwrap();
+        let cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM file_revisions WHERE rel_path = 'src/manual_notepad.rs' AND source = 'daemon'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if cnt > 0 {
+            manual_captured = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(manual_captured, "watcher did not capture src/manual_notepad.rs");
+
+    {
+        let conn = open_db(&db_path).unwrap();
+        let secret_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM file_revisions WHERE rel_path LIKE '%.env%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(secret_cnt, 0, ".env.prod must never enter file_revisions");
+    }
+
+    // ShellCmdStart -> edit -> immediate ShellCmdEnd must flush edit BEFORE command seq.
+    let cwd_str = repo.path().to_string_lossy().into_owned();
+    let start_resp = send_pipe(
+        data.path(),
+        &DaemonRequest::ShellCmdStart {
+            cwd: cwd_str.clone(),
+            command: "cargo test".to_string(),
+            shell_session_id: Some("ps-test-1".to_string()),
+            started_at: Some(1_780_000_010_000),
+        },
+    )
+    .unwrap();
+    assert!(start_resp.ok);
+
+    fs::write(
+        repo.path().join("src/flushed_before_cmd.rs"),
+        "pub fn flushed() -> bool { true }\n",
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let end_resp = send_pipe(
+        data.path(),
+        &DaemonRequest::ShellCmdEnd {
+            cwd: cwd_str,
+            command: "cargo test".to_string(),
+            shell_session_id: Some("ps-test-1".to_string()),
+            exit_code: Some(1),
+            ok: Some(false),
+            started_at: Some(1_780_000_010_000),
+            ended_at: Some(1_780_000_010_400),
+            duration_ms: Some(400),
+            output: Some("error[E0308]: mismatched types\n --> src/flushed_before_cmd.rs:1:1\n".to_string()),
+        },
+    )
+    .unwrap();
+    assert!(end_resp.ok);
+    assert_eq!(end_resp.message, "recorded");
+
+    {
+        let conn = open_db(&db_path).unwrap();
+        let rev_seq: i64 = conn
+            .query_row(
+                "SELECT seq FROM file_revisions WHERE rel_path = 'src/flushed_before_cmd.rs'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let (cmd_seq, cmd_status, cmd_source): (i64, String, String) = conn
+            .query_row(
+                "SELECT seq, status, source FROM command_runs WHERE command_redacted = 'cargo test' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(cmd_source, "powershell");
+        assert_eq!(cmd_status, "failed");
+        assert!(
+            rev_seq < cmd_seq,
+            "forced debounce flush must order file revision seq ({rev_seq}) before command seq ({cmd_seq})"
+        );
+    }
+
+    // Stop daemon cleanly.
+    let stop_resp = send_pipe(data.path(), &DaemonRequest::Stop).unwrap();
+    assert!(stop_resp.ok);
+    let join_res = tokio::time::timeout(Duration::from_secs(5), daemon_task)
+        .await
+        .expect("daemon stop timed out")
+        .expect("daemon task panicked");
+    assert!(join_res.is_ok(), "daemon returned error: {join_res:?}");
+}

@@ -1,0 +1,254 @@
+use std::ffi::c_void;
+use std::io;
+use std::ptr;
+
+use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, ERROR_INSUFFICIENT_BUFFER, HANDLE, HLOCAL};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
+    SE_FILE_OBJECT, SE_KERNEL_OBJECT,
+};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TokenAppContainerSid, TokenUser, DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_APPCONTAINER_INFORMATION, TOKEN_QUERY,
+    TOKEN_USER,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+/// Returns the Windows SID string (e.g. `S-1-5-21-...`) of the current process user.
+pub fn current_user_sid_string() -> io::Result<String> {
+    let (user_sid, _) = current_user_and_appcontainer_sids()?;
+    Ok(user_sid)
+}
+
+fn current_user_and_appcontainer_sids() -> io::Result<(String, Option<String>)> {
+    let mut token: HANDLE = ptr::null_mut();
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    struct TokenGuard(HANDLE);
+    impl Drop for TokenGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+    let _guard = TokenGuard(token);
+
+    let mut needed = 0u32;
+    let first = unsafe { GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed) };
+    if first == 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
+            return Err(err);
+        }
+    }
+    if needed == 0 {
+        return Err(io::Error::other("GetTokenInformation returned zero size"));
+    }
+
+    let mut buf = vec![0u8; needed as usize];
+    let ok2 = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast::<c_void>(),
+            needed,
+            &mut needed,
+        )
+    };
+    if ok2 == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let token_user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
+    let user_sid = unsafe { sid_to_string(token_user.User.Sid) }?;
+
+    let app_container_sid = query_appcontainer_sid_string(token);
+    Ok((user_sid, app_container_sid))
+}
+
+fn query_appcontainer_sid_string(token: HANDLE) -> Option<String> {
+    let mut needed = 0u32;
+    let _ = unsafe {
+        GetTokenInformation(
+            token,
+            TokenAppContainerSid,
+            ptr::null_mut(),
+            0,
+            &mut needed,
+        )
+    };
+    if needed < std::mem::size_of::<TOKEN_APPCONTAINER_INFORMATION>() as u32 {
+        return None;
+    }
+    let mut buf = vec![0u8; needed as usize];
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenAppContainerSid,
+            buf.as_mut_ptr().cast::<c_void>(),
+            needed,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let info = unsafe { &*(buf.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>()) };
+    if info.TokenAppContainer.is_null() {
+        return None;
+    }
+    unsafe { sid_to_string(info.TokenAppContainer) }.ok()
+}
+
+unsafe fn sid_to_string(psid: windows_sys::Win32::Security::PSID) -> io::Result<String> {
+    let mut wide_sid: *mut u16 = ptr::null_mut();
+    let ok = ConvertSidToStringSidW(psid, &mut wide_sid);
+    if ok == 0 || wide_sid.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let sid = utf16_ptr_to_string(wide_sid);
+    LocalFree(wide_sid.cast::<c_void>() as HLOCAL);
+    Ok(sid)
+}
+
+/// Owned Windows `SECURITY_DESCRIPTOR` + `SECURITY_ATTRIBUTES` restricting access
+/// exclusively to the current user SID (`D:P(A;;GA;;;<USER_SID>)`).
+pub struct UserOnlySecurityDescriptor {
+    sd_ptr: PSECURITY_DESCRIPTOR,
+    attrs: SECURITY_ATTRIBUTES,
+    pub sid: String,
+    pub sddl: String,
+}
+
+impl UserOnlySecurityDescriptor {
+    pub fn new() -> io::Result<Self> {
+        let (sid, ac_sid) = current_user_and_appcontainer_sids()?;
+        let sddl = match ac_sid {
+            Some(ac) => format!("D:P(A;;GA;;;{sid})(A;;GA;;;{ac})"),
+            None => format!("D:P(A;;GA;;;{sid})"),
+        };
+        let wide = to_wide_null(&sddl);
+        let mut sd_ptr: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd_ptr,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 || sd_ptr.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd_ptr,
+            bInheritHandle: 0,
+        };
+        Ok(Self {
+            sd_ptr,
+            attrs,
+            sid,
+            sddl,
+        })
+    }
+
+    pub fn as_security_attributes_mut_ptr(&mut self) -> *mut c_void {
+        (&mut self.attrs as *mut SECURITY_ATTRIBUTES).cast::<c_void>()
+    }
+}
+
+impl Drop for UserOnlySecurityDescriptor {
+    fn drop(&mut self) {
+        if !self.sd_ptr.is_null() {
+            unsafe {
+                LocalFree(self.sd_ptr as HLOCAL);
+            }
+            self.sd_ptr = ptr::null_mut();
+        }
+    }
+}
+
+/// Queries the active DACL SDDL string for an existing Windows Named Pipe path.
+pub fn query_pipe_sddl_for_path(pipe_path: &str) -> io::Result<String> {
+    let wide_path = to_wide_null(pipe_path);
+    let mut sd_ptr: PSECURITY_DESCRIPTOR = ptr::null_mut();
+
+    let mut status = unsafe {
+        GetNamedSecurityInfoW(
+            wide_path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut sd_ptr,
+        )
+    };
+    if status != 0 {
+        status = unsafe {
+            GetNamedSecurityInfoW(
+                wide_path.as_ptr(),
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut sd_ptr,
+            )
+        };
+    }
+    if status != 0 || sd_ptr.is_null() {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+
+    struct SdGuard(PSECURITY_DESCRIPTOR);
+    impl Drop for SdGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0 as HLOCAL);
+                }
+            }
+        }
+    }
+    let _sd_guard = SdGuard(sd_ptr);
+
+    let mut sddl_ptr: *mut u16 = ptr::null_mut();
+    let ok = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd_ptr,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &mut sddl_ptr,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 || sddl_ptr.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let sddl = unsafe { utf16_ptr_to_string(sddl_ptr) };
+    unsafe {
+        LocalFree(sddl_ptr.cast::<c_void>() as HLOCAL);
+    }
+    Ok(sddl)
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+unsafe fn utf16_ptr_to_string(ptr: *const u16) -> String {
+    let mut len = 0usize;
+    while *ptr.add(len) != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+}

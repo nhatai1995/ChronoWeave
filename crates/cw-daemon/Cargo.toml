@@ -4,9 +4,29 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "cw_daemon"
+path = "src/lib.rs"
+
 [[bin]]
 name = "chronoweave-daemon"
 path = "src/main.rs"
 
 [dependencies]
+clap = { version = "4", features = ["derive"] }
 cw-core = { path = "../cw-core" }
+dunce = "1"
+notify = { version = "6.1", default-features = false }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Memory", "Win32_System_Threading"] }
+
+[dev-dependencies]
+tempfile = "3"
