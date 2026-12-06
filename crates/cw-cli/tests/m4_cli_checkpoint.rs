@@ -107,6 +107,12 @@ fn cli_checkpoint_list_run_autocheckpoint_dry_run_and_rollback() {
     let list_after = run_cw(repo.path(), data.path(), &["checkpoint", "--list"]);
     assert!(list_after.status.success());
     assert!(!String::from_utf8_lossy(&list_after.stdout).contains("before-risky"));
+
+    // UX guards: blank `--delete ""` and bare `cw checkpoint delete` must fail safely.
+    let empty_flag = run_cw(repo.path(), data.path(), &["checkpoint", "--delete", ""]);
+    assert!(!empty_flag.status.success());
+    let missing_tgt = run_cw(repo.path(), data.path(), &["checkpoint", "delete"]);
+    assert!(!missing_tgt.status.success());
 }
 
 #[test]

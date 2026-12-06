@@ -98,7 +98,7 @@ pub fn execute_run(cmd_args: &[String], no_checkpoint: bool, overrides: &CliOver
                 let redacted = SecretRedactor::global().redact(&raw_cmd).text;
                 let short: String = redacted.chars().take(60).collect();
                 let label = format!("auto:cw-run:{short}");
-                if let Err(e) = create_checkpoint(
+                match create_checkpoint(
                     &mut ctx.conn,
                     &ctx.cas,
                     ws.id,
@@ -106,7 +106,17 @@ pub fn execute_run(cmd_args: &[String], no_checkpoint: bool, overrides: &CliOver
                     &label,
                     now_ms(),
                 ) {
-                    eprintln!("cw run: auto-checkpoint skipped: {e}");
+                    Ok(rep) => {
+                        if rep.cap_exceeded {
+                            eprintln!(
+                                "cw run: warning: auto-checkpoint #{} hit safety cap (files={}, skipped={}); excess dirty files left untouched.",
+                                rep.id, rep.file_count, rep.skipped_files
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("cw run: auto-checkpoint skipped: {e}");
+                    }
                 }
             }
         }

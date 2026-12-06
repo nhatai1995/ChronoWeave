@@ -262,21 +262,57 @@ fn main() {
             limit,
             workspace,
         } => {
-            let delete_target = if delete.is_some() {
-                delete
+            if let Some(ref raw_del) = delete {
+                let trimmed = raw_del.trim();
+                if trimmed.is_empty() {
+                    run_unit(Err(
+                        "checkpoint --delete requires a non-empty checkpoint id or label"
+                            .to_string(),
+                    ))
+                } else if label.is_some() || target.is_some() {
+                    run_unit(Err(
+                        "unexpected positional argument alongside `--delete`".to_string()
+                    ))
+                } else {
+                    run_unit(commands::cmd_checkpoint(
+                        None,
+                        false,
+                        Some(trimmed),
+                        limit,
+                        workspace.as_deref(),
+                        &overrides,
+                    ))
+                }
             } else if label.as_deref() == Some("delete") {
-                target
+                let trimmed_tgt = target.as_deref().map(str::trim).unwrap_or("");
+                if trimmed_tgt.is_empty() {
+                    run_unit(Err(
+                        "usage: cw checkpoint delete <id-or-label>".to_string()
+                    ))
+                } else {
+                    run_unit(commands::cmd_checkpoint(
+                        None,
+                        false,
+                        Some(trimmed_tgt),
+                        limit,
+                        workspace.as_deref(),
+                        &overrides,
+                    ))
+                }
+            } else if let Some(extra) = target {
+                run_unit(Err(format!(
+                    "unexpected extra argument `{extra}` for `cw checkpoint`"
+                )))
             } else {
-                None
-            };
-            run_unit(commands::cmd_checkpoint(
-                label.as_deref(),
-                list,
-                delete_target.as_deref(),
-                limit,
-                workspace.as_deref(),
-                &overrides,
-            ))
+                run_unit(commands::cmd_checkpoint(
+                    label.as_deref(),
+                    list,
+                    None,
+                    limit,
+                    workspace.as_deref(),
+                    &overrides,
+                ))
+            }
         }
         Commands::Rollback {
             target,

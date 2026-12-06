@@ -310,11 +310,15 @@ pub fn find_daemon_binary() -> Option<PathBuf> {
 /// Spawns `chronoweave-daemon` detached/hidden (zero console window & zero inherited handles on Windows)
 /// and waits until its Named Pipe answers `Ping`.
 pub fn spawn_daemon_hidden(dir: &Path) -> Result<DaemonResponse, String> {
-    if let Ok(resp) = send_daemon_request(dir, &DaemonRequest::Ping, 200) {
-        if resp.ok {
+    match send_daemon_request_detailed(dir, &DaemonRequest::Ping, 200) {
+        Ok(resp) if resp.ok => {
             warn_if_version_mismatch(&resp);
             return Ok(resp);
         }
+        Err(DaemonIpcError::AccessDenied(e)) => {
+            return Err(format!("cannot start chronoweave-daemon: {e}"));
+        }
+        _ => {}
     }
 
     fs::create_dir_all(dir).map_err(|e| format!("create data_dir failed: {e}"))?;
@@ -339,11 +343,15 @@ pub fn spawn_daemon_hidden(dir: &Path) -> Result<DaemonResponse, String> {
 
     let deadline = Instant::now() + Duration::from_millis(3000);
     while Instant::now() < deadline {
-        if let Ok(resp) = send_daemon_request(dir, &DaemonRequest::Ping, 200) {
-            if resp.ok {
+        match send_daemon_request_detailed(dir, &DaemonRequest::Ping, 200) {
+            Ok(resp) if resp.ok => {
                 warn_if_version_mismatch(&resp);
                 return Ok(resp);
             }
+            Err(DaemonIpcError::AccessDenied(e)) => {
+                return Err(format!("cannot start chronoweave-daemon: {e}"));
+            }
+            _ => {}
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -465,29 +473,83 @@ pub fn cmd_daemon_start(overrides: &CliOverrides) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn wait_for_pid_exit(pid: u32, timeout_ms: u32) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, HANDLE, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+
+    if pid == 0 {
+        return Ok(());
+    }
+
+    struct ProcGuard(HANDLE);
+    impl Drop for ProcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            // Process already exited before OpenProcess ran.
+            return Ok(());
+        }
+        return Err(format!("OpenProcess(SYNCHRONIZE, pid={pid}) failed: {err}"));
+    }
+    let _guard = ProcGuard(handle);
+
+    let wait_res = unsafe { WaitForSingleObject(handle, timeout_ms) };
+    if wait_res == WAIT_OBJECT_0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "timed out waiting {timeout_ms} ms for chronoweave-daemon process (pid={pid}) to exit; process may still be running"
+        ))
+    }
+}
+
 pub fn cmd_daemon_stop() -> Result<(), String> {
     let dir = data_dir().map_err(|e| format!("data_dir error: {e}"))?;
     match send_daemon_request_detailed(&dir, &DaemonRequest::Stop, 1500) {
         Ok(resp) => {
             let pid = resp.pid.unwrap_or(0);
-            let deadline = Instant::now() + Duration::from_millis(3000);
-            while Instant::now() < deadline {
-                match send_daemon_request_detailed(&dir, &DaemonRequest::Ping, 200) {
-                    Err(DaemonIpcError::NotRunning(_)) => {
-                        println!("Stopped chronoweave-daemon cleanly (pid={pid}).");
-                        return Ok(());
-                    }
-                    Err(DaemonIpcError::AccessDenied(e)) => {
-                        return Err(format!("cannot verify daemon shutdown: {e}"));
-                    }
-                    Ok(_) | Err(DaemonIpcError::TimedOut(_)) | Err(DaemonIpcError::Other(_)) => {
-                        thread::sleep(Duration::from_millis(50));
+            #[cfg(windows)]
+            {
+                wait_for_pid_exit(pid, 5000)?;
+                println!("Stopped chronoweave-daemon cleanly (pid={pid}).");
+                Ok(())
+            }
+            #[cfg(not(windows))]
+            {
+                let deadline = Instant::now() + Duration::from_millis(5000);
+                while Instant::now() < deadline {
+                    match send_daemon_request_detailed(&dir, &DaemonRequest::Ping, 200) {
+                        Err(DaemonIpcError::NotRunning(_)) => {
+                            println!("Stopped chronoweave-daemon cleanly (pid={pid}).");
+                            return Ok(());
+                        }
+                        Err(DaemonIpcError::AccessDenied(e)) => {
+                            return Err(format!("cannot verify daemon shutdown: {e}"));
+                        }
+                        Ok(_) | Err(DaemonIpcError::TimedOut(_)) | Err(DaemonIpcError::Other(_)) => {
+                            thread::sleep(Duration::from_millis(50));
+                        }
                     }
                 }
+                Err(format!(
+                    "timed out waiting for chronoweave-daemon (pid={pid}) to stop; binary may still be running"
+                ))
             }
-            Err(format!(
-                "timed out waiting for chronoweave-daemon (pid={pid}) to stop; binary may still be running"
-            ))
         }
         Err(DaemonIpcError::NotRunning(_)) => {
             println!("chronoweave-daemon is not running.");
