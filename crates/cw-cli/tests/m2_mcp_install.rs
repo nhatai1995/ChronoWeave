@@ -1,0 +1,91 @@
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+fn cw_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_cw")
+}
+
+fn init_temp_git_repo(root: &Path) {
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.email", "dev@example.com"][..],
+        &["config", "user.name", "Dev"][..],
+        &["add", "."][..],
+        &["commit", "-m", "init"][..],
+    ] {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
+}
+
+fn run_cw(cwd: &Path, data_dir: &Path, args: &[&str]) -> Output {
+    Command::new(cw_bin())
+        .current_dir(cwd)
+        .env("CW_DATA_DIR", data_dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn mcp_install_supports_generic_dry_run_and_idempotent_claude_code_merge() {
+    let data_tmp = TempDir::new().unwrap();
+    let repo_tmp = TempDir::new().unwrap();
+    init_temp_git_repo(repo_tmp.path());
+
+    let repo = repo_tmp.path();
+    let data_dir = data_tmp.path();
+
+    // 1. generic-json prints valid snippet without touching disk
+    let gen_out = run_cw(repo, data_dir, &["mcp", "install", "--client", "generic-json"]);
+    assert!(gen_out.status.success());
+    let gen_val: Value = serde_json::from_slice(&gen_out.stdout).unwrap();
+    assert!(gen_val["mcpServers"]["chronoweave"]["command"].is_string());
+
+    // 2. claude-code --dry-run does not create .mcp.json
+    let dry_out = run_cw(
+        repo,
+        data_dir,
+        &["mcp", "install", "--client", "claude-code", "--dry-run"],
+    );
+    assert!(dry_out.status.success());
+    assert!(String::from_utf8_lossy(&dry_out.stdout).contains("chronoweave"));
+    assert!(!repo.join(".mcp.json").exists());
+
+    // 3. Real install preserves existing "other-mcp", writes .bak, and stays idempotent
+    let mcp_json = repo.join(".mcp.json");
+    fs::write(
+        &mcp_json,
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "other-mcp": { "command": "npx", "args": ["-y", "other"] }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    assert!(run_cw(repo, data_dir, &["mcp", "install", "--client", "claude-code"]).status.success());
+    assert!(repo.join(".mcp.json.bak").exists());
+    assert!(run_cw(repo, data_dir, &["mcp", "install", "--client", "claude-code"]).status.success());
+
+    let merged: Value = serde_json::from_str(&fs::read_to_string(&mcp_json).unwrap()).unwrap();
+    assert_eq!(merged["mcpServers"]["other-mcp"]["command"], "npx");
+    assert!(merged["mcpServers"]["chronoweave"]["command"].is_string());
+    assert_eq!(merged["mcpServers"]["chronoweave"]["args"][0], "--workspace");
+}

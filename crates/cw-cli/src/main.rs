@@ -3,6 +3,7 @@ mod common;
 mod hook_antigravity;
 mod hook_claude;
 mod install;
+mod mcp_install;
 mod run_cmd;
 
 use std::path::PathBuf;
@@ -36,6 +37,11 @@ enum Commands {
     Hook {
         #[command(subcommand)]
         action: HookAction,
+    },
+    /// MCP server configuration installer.
+    Mcp {
+        #[command(subcommand)]
+        action: McpAction,
     },
     /// Executes a command while teeing stdout/stderr and recording causal links.
     Run {
@@ -126,6 +132,21 @@ enum HookAction {
     },
 }
 
+#[derive(Subcommand)]
+enum McpAction {
+    /// Installs chronoweave-mcp into an MCP client config (antigravity, claude-code, cursor, generic-json).
+    Install {
+        #[arg(long)]
+        client: String,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        global: bool,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+}
+
 fn main() {
     let cli = Cli::parse();
     let overrides = CliOverrides {
@@ -152,6 +173,19 @@ fn main() {
                 global,
                 workspace,
             } => run_unit(install::install_hooks(
+                &client,
+                dry_run,
+                global,
+                workspace.as_deref(),
+            )),
+        },
+        Commands::Mcp { action } => match action {
+            McpAction::Install {
+                client,
+                dry_run,
+                global,
+                workspace,
+            } => run_unit(mcp_install::install_mcp(
                 &client,
                 dry_run,
                 global,

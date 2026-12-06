@@ -245,7 +245,7 @@ fn resolve_cw_exe_command(forward_slashes: bool) -> Result<String, String> {
     Ok(format!("\"{formatted}\""))
 }
 
-fn read_json_object(path: &Path) -> Result<Map<String, Value>, String> {
+pub(crate) fn read_json_object(path: &Path) -> Result<Map<String, Value>, String> {
     if !path.exists() {
         return Ok(Map::new());
     }
@@ -261,7 +261,7 @@ fn read_json_object(path: &Path) -> Result<Map<String, Value>, String> {
     }
 }
 
-fn ensure_object_field<'a>(
+pub(crate) fn ensure_object_field<'a>(
     map: &'a mut Map<String, Value>,
     key: &str,
 ) -> &'a mut Map<String, Value> {
@@ -316,7 +316,7 @@ fn is_chronoweave_hook(hook_val: &Value) -> bool {
         .is_some_and(|cmd| cmd.contains("hook claude-code"))
 }
 
-fn write_atomic_with_backup(target: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_atomic_with_backup(target: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = target
         .parent()
         .ok_or_else(|| format!("invalid target path: {}", target.display()))?;

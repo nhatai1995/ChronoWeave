@@ -288,5 +288,20 @@ pub fn cmd_doctor(workspace: Option<&Path>, overrides: &CliOverrides) -> bool {
         );
     }
 
+    let mcp_name = if cfg!(windows) {
+        "chronoweave-mcp.exe"
+    } else {
+        "chronoweave-mcp"
+    };
+    let mcp_found = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join(mcp_name)))
+        .is_some_and(|p| p.exists());
+    if mcp_found {
+        println!("[OK] mcp binary: {mcp_name} found alongside cw");
+    } else {
+        println!("[WARN] mcp binary: {mcp_name} not found alongside cw");
+    }
+
     healthy
 }
