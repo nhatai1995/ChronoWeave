@@ -8,6 +8,8 @@ use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension, Tran
 
 use crate::cas::CasStore;
 
+pub const SCHEMA_VERSION: i64 = 2;
+
 const SCHEMA_V1_SQL: &str = "
 CREATE TABLE IF NOT EXISTS meta_seq (
     id       INTEGER PRIMARY KEY CHECK (id = 1),
@@ -122,6 +124,22 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
 
 INSERT INTO memory_fts(memory_fts, rank) VALUES('secure-delete', 1);
 PRAGMA user_version = 1;
+";
+
+const SCHEMA_V2_SQL: &str = "
+CREATE TABLE IF NOT EXISTS memory_embeddings (
+    workspace_id  INTEGER NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    entity_type   TEXT NOT NULL,
+    entity_id     INTEGER NOT NULL,
+    model         TEXT NOT NULL,
+    content_hash  TEXT NOT NULL,
+    dim           INTEGER NOT NULL,
+    vector        BLOB NOT NULL,
+    created_at    INTEGER NOT NULL,
+    PRIMARY KEY (workspace_id, entity_type, entity_id, model)
+);
+CREATE INDEX IF NOT EXISTS idx_embeddings_ws_model ON memory_embeddings(workspace_id, model);
+PRAGMA user_version = 2;
 ";
 
 #[derive(Debug, Clone)]
@@ -287,17 +305,20 @@ pub fn open_db_readonly(path: &Path, busy_timeout_ms: u64) -> rusqlite::Result<C
     Ok(conn)
 }
 
-/// Runs V1.3 schema migrations (`PRAGMA user_version = 1`) only when needed,
+/// Runs schema migrations up to `SCHEMA_VERSION` only when needed,
 /// reading `user_version` outside any transaction to avoid write-lock contention.
 pub fn init_db(conn: &mut Connection) -> rusqlite::Result<()> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version >= 1 {
+    if version >= SCHEMA_VERSION {
         return Ok(());
     }
     with_immediate_tx(conn, |tx| {
         let tx_version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if tx_version < 1 {
             tx.execute_batch(SCHEMA_V1_SQL)?;
+        }
+        if tx_version < 2 {
+            tx.execute_batch(SCHEMA_V2_SQL)?;
         }
         Ok::<(), rusqlite::Error>(())
     })
@@ -555,6 +576,11 @@ pub fn forget_memory_entity(
          WHERE workspace_id = ?1 AND entity_type = ?2 AND entity_id = ?3",
         params![workspace_id, entity_type, entity_id],
     )?;
+    let _ = conn.execute(
+        "DELETE FROM memory_embeddings
+         WHERE workspace_id = ?1 AND entity_type = ?2 AND entity_id = ?3",
+        params![workspace_id, entity_type, entity_id],
+    );
     conn.execute_batch("INSERT INTO memory_fts(memory_fts) VALUES('optimize');")?;
     checkpoint_truncate_with_retry(conn)
 }
@@ -756,8 +782,15 @@ pub(crate) fn delete_fts_entities(
         "DELETE FROM memory_fts
          WHERE workspace_id = ?1 AND entity_type = ?2 AND entity_id = ?3",
     )?;
+    let mut emb_stmt = tx.prepare(
+        "DELETE FROM memory_embeddings
+         WHERE workspace_id = ?1 AND entity_type = ?2 AND entity_id = ?3",
+    ).ok();
     for &id in ids {
         stmt.execute(params![workspace_id, entity_type, id])?;
+        if let Some(ref mut es) = emb_stmt {
+            es.execute(params![workspace_id, entity_type, id])?;
+        }
     }
     Ok(())
 }

@@ -115,6 +115,25 @@ cw stats
 cw capsule
 cw doctor
 
+# Opt-in local semantic search (loopback Ollama only, 100% offline, fail-open to FTS5)
+cw index --model nomic-embed-text
+cw search "sqlite write contention" --semantic
+```
+
+To enable hybrid FTS5 + semantic RRF search automatically in both `cw search` and MCP `search_causal_memory`, add to `<data_dir>/config.toml` (or set `CW_SEMANTIC_ENABLED=true`):
+
+```toml
+[semantic]
+enabled = true
+ollama_url = "http://127.0.0.1:11434"
+model = "nomic-embed-text"
+timeout_ms = 1500
+```
+
+*(Only loopback `http://127.0.0.1`, `localhost`, or `[::1]` URLs are accepted; all text is redacted before embedding.)*
+
+```bash
+
 # Pause, resume, or purge history
 cw pause
 cw resume

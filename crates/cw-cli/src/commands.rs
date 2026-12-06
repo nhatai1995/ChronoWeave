@@ -14,9 +14,10 @@ use cw_core::graph::{
 };
 use cw_core::ipc::DaemonRequest;
 use cw_core::query::{
-    format_relative_age, query_detailed_stats, query_search_hits, query_timeline, SearchKindFilter,
-    SearchQuery, TimelineKindFilter, TimelineQuery,
+    format_relative_age, query_detailed_stats, query_hybrid_search_hits, query_timeline,
+    HybridMode, SearchKindFilter, SearchQuery, TimelineKindFilter, TimelineQuery,
 };
+use cw_core::semantic::{count_workspace_embeddings, index_workspace_embeddings};
 
 use crate::common::{
     now_ms, open_workspace_ctx, open_workspace_ctx_readonly, refresh_branch_if_present,
@@ -212,10 +213,15 @@ pub fn cmd_search(
     limit: usize,
     since_hours: Option<u32>,
     kind_raw: &str,
+    semantic: bool,
+    fts_only: bool,
     json_out: bool,
     workspace: Option<&Path>,
     overrides: &CliOverrides,
 ) -> Result<(), String> {
+    if semantic && fts_only {
+        return Err("cannot pass both `--semantic` and `--fts-only`".to_string());
+    }
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Err("search query must not be empty".to_string());
@@ -224,8 +230,16 @@ pub fn cmd_search(
     let ctx = open_workspace_ctx_readonly(workspace, overrides)?;
     let ws = require_registered_workspace(&ctx)?;
 
+    let mode = if fts_only {
+        HybridMode::FtsOnly
+    } else if semantic {
+        HybridMode::ForceSemantic
+    } else {
+        HybridMode::Auto
+    };
+
     let now = now_ms();
-    let result = query_search_hits(
+    let result = query_hybrid_search_hits(
         &ctx.conn,
         ws.id,
         &SearchQuery {
@@ -235,6 +249,8 @@ pub fn cmd_search(
             now_ms: now,
             kind,
         },
+        &ctx.cfg.semantic,
+        mode,
     )
     .map_err(|e| format!("search memory failed: {e}"))?;
 
@@ -245,14 +261,25 @@ pub fn cmd_search(
         return Ok(());
     }
 
+    if let Some(ref reason) = result.semantic_fallback_reason {
+        if semantic {
+            eprintln!("[cw search: semantic fallback to FTS5 ({reason})]");
+        }
+    }
+
     if result.hits.is_empty() {
         println!("No causal memory matches for `{trimmed}`.");
         return Ok(());
     }
 
+    let mode_tag = if result.semantic_used {
+        "hybrid-rrf"
+    } else {
+        "fts5"
+    };
     println!(
-        "Found {} match(es) for `{}` (kind={}):",
-        result.count, result.query, result.kind
+        "Found {} match(es) for `{}` (kind={}, mode={}):",
+        result.count, result.query, result.kind, mode_tag
     );
     for hit in &result.hits {
         let ts = hit.created_at_utc.as_deref().unwrap_or("unknown-time");
@@ -262,9 +289,60 @@ pub fn cmd_search(
             .unwrap_or_default();
         let src = hit.source.as_deref().unwrap_or("-");
         println!(
-            "- [{} #{}] {}{} ({}): {}",
-            hit.entity_type, hit.entity_id, ts, age, src, hit.preview
+            "- [{} #{} | {}] {}{} ({}): {}",
+            hit.entity_type, hit.entity_id, hit.score_source, ts, age, src, hit.preview
         );
+    }
+    Ok(())
+}
+
+pub fn cmd_index(
+    model_override: Option<&str>,
+    ollama_url_override: Option<&str>,
+    limit: usize,
+    force: bool,
+    json_out: bool,
+    workspace: Option<&Path>,
+    overrides: &CliOverrides,
+) -> Result<(), String> {
+    let mut ctx = open_workspace_ctx(workspace, overrides)?;
+    let ws = require_registered_workspace(&ctx)?;
+
+    let mut sem_cfg = ctx.cfg.semantic.clone();
+    if let Some(m) = model_override {
+        sem_cfg.model = m.trim().to_string();
+    }
+    if let Some(u) = ollama_url_override {
+        sem_cfg.ollama_url = u.trim().to_string();
+    }
+    sem_cfg.validate().map_err(|e| e.to_string())?;
+
+    let report = index_workspace_embeddings(&mut ctx.conn, ws.id, &sem_cfg, limit, force, now_ms())?;
+
+    if json_out {
+        let text = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("serialize json failed: {e}"))?;
+        println!("{text}");
+    } else {
+        println!(
+            "Indexed semantic embeddings for {} (model={}, url={}): scanned={}, indexed={}, skipped={}, failed={}",
+            ctx.workspace_root.display(),
+            report.model,
+            report.ollama_url,
+            report.scanned,
+            report.indexed,
+            report.skipped_up_to_date,
+            report.failed
+        );
+        if let Some(ref err) = report.first_error {
+            eprintln!("first error: {err}");
+        }
+    }
+
+    if report.indexed == 0 && report.failed > 0 {
+        return Err(report
+            .first_error
+            .unwrap_or_else(|| "failed indexing semantic embeddings".to_string()));
     }
     Ok(())
 }
@@ -681,6 +759,18 @@ pub fn cmd_doctor(workspace: Option<&Path>, overrides: &CliOverrides) -> bool {
                 println!(
                     "[OK] counts: revisions={}, commands={}, unresolved_failures={}, handoffs={}",
                     st.revision_count, st.command_count, st.unresolved_failures, st.handoff_count
+                );
+            }
+            let emb_count = count_workspace_embeddings(&ctx.conn, ws.id, &ctx.cfg.semantic.model);
+            if ctx.cfg.semantic.enabled {
+                println!(
+                    "[OK] semantic: enabled (model={}, url={}, embeddings={})",
+                    ctx.cfg.semantic.model, ctx.cfg.semantic.ollama_url, emb_count
+                );
+            } else {
+                println!(
+                    "[OK] semantic: disabled (opt-in, model={}, embeddings={})",
+                    ctx.cfg.semantic.model, emb_count
                 );
             }
         }

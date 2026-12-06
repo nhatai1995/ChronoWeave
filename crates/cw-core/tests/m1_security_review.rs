@@ -40,7 +40,7 @@ fn c1_init_db_reads_user_version_without_write_lock_and_readonly_opens_cleanly()
     let ver: i64 = ro
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 1);
+    assert_eq!(ver, cw_core::db::SCHEMA_VERSION);
     assert!(
         t0.elapsed().as_millis() < 1000,
         "init_db/open_db_readonly blocked behind writer: {:?}",

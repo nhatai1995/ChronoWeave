@@ -10,3 +10,4 @@ pub mod graph;
 pub mod ipc;
 pub mod query;
 pub mod redactor;
+pub mod semantic;

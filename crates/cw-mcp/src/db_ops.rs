@@ -4,11 +4,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use cw_core::cas::{is_sensitive_path, CasStore};
 use cw_core::compiler::{compile_capsule, generate_nonce, wrap_untrusted, CompileOptions};
 use cw_core::config::{data_dir, CliOverrides, CwConfig};
-use cw_core::db::{init_db, open_db_readonly, open_db_with_timeout, search_memory};
+use cw_core::db::{init_db, open_db_readonly, open_db_with_timeout};
 use cw_core::git::{find_git_root, normalize_path, resolve_safe_workspace_rel_path};
 use cw_core::graph::{
     compute_unified_diff, find_workspace, save_handoff, WorkspaceInfo,
 };
+use cw_core::query::{query_hybrid_search_hits, HybridMode, SearchKindFilter, SearchQuery};
 use rusqlite::{params, Connection, OptionalExtension};
 
 const MAX_HANDOFF_GOAL_CHARS: usize = 500;
@@ -351,52 +352,46 @@ pub fn op_search_causal_memory(
     let (root, norm) = resolve_workspace(mcp_cfg, workspace_path)?;
     let ws = require_ws(&ctx, &root, &norm)?;
 
-    let hours = since_hours.map(|v| v as i64).unwrap_or(48).clamp(1, 2160);
+    let hours = since_hours.unwrap_or(48).clamp(1, 2160);
     let ts = now_ms();
-    let cutoff = ts.saturating_sub(hours * 3_600_000);
     let nonce = generate_nonce();
 
-    let hits = search_memory(&ctx.conn, ws.id, trimmed, 25)
-        .map_err(|e| format!("search_memory failed: {e}"))?;
+    let result = query_hybrid_search_hits(
+        &ctx.conn,
+        ws.id,
+        &SearchQuery {
+            keyword: trimmed,
+            limit: 25,
+            since_hours: Some(hours),
+            now_ms: ts,
+            kind: SearchKindFilter::All,
+        },
+        &ctx.cfg.semantic,
+        HybridMode::Auto,
+    )
+    .map_err(|e| format!("search_memory failed: {e}"))?;
 
-    let mut lines = Vec::new();
-    for (entity_type, entity_id, content) in hits {
-        let created_at = lookup_entity_created_at(&ctx.conn, &entity_type, entity_id)?;
-        if let Some(t) = created_at {
-            if t < cutoff {
-                continue;
-            }
-        }
-        let preview = content.lines().take(4).collect::<Vec<_>>().join(" | ");
-        lines.push(format!("- [{entity_type} #{entity_id}] {preview}"));
-    }
-
-    if lines.is_empty() {
+    if result.hits.is_empty() {
         return Ok(format!(
             "No causal memory matches for `{trimmed}` in the last {hours}h."
         ));
     }
 
+    let lines: Vec<String> = result
+        .hits
+        .iter()
+        .map(|h| format!("- [{} #{}] {}", h.entity_type, h.entity_id, h.preview))
+        .collect();
+
+    let mode_suffix = if result.semantic_used {
+        ", hybrid-rrf"
+    } else {
+        ""
+    };
     let wrapped = wrap_untrusted("memory_search", &nonce, &lines.join("\n"));
     Ok(format!(
-        "## Causal Memory Search: `{trimmed}` (last {hours}h)\n{wrapped}"
+        "## Causal Memory Search: `{trimmed}` (last {hours}h{mode_suffix})\n{wrapped}"
     ))
-}
-
-fn lookup_entity_created_at(
-    conn: &Connection,
-    entity_type: &str,
-    entity_id: i64,
-) -> Result<Option<i64>, String> {
-    let sql = match entity_type {
-        "file_rev" => "SELECT created_at FROM file_revisions WHERE id = ?1",
-        "cmd" => "SELECT created_at FROM command_runs WHERE id = ?1",
-        "handoff" => "SELECT created_at FROM handoffs WHERE id = ?1",
-        _ => return Ok(None),
-    };
-    conn.query_row(sql, params![entity_id], |r| r.get(0))
-        .optional()
-        .map_err(|e| e.to_string())
 }
 
 pub fn op_save_session_handoff(

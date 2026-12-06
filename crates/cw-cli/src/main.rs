@@ -109,7 +109,7 @@ enum Commands {
         #[arg(long)]
         workspace: Option<PathBuf>,
     },
-    /// Searches causal memory (FTS5 trigram + short-keyword fallback) across errors, commands, files, and handoffs.
+    /// Searches causal memory (FTS5 trigram + optional local Ollama hybrid RRF) across errors, commands, files, and handoffs.
     Search {
         query: String,
         #[arg(long, default_value_t = 20)]
@@ -118,6 +118,25 @@ enum Commands {
         since_hours: Option<u32>,
         #[arg(long, default_value = "all")]
         kind: String,
+        #[arg(long)]
+        semantic: bool,
+        #[arg(long)]
+        fts_only: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// Incrementally builds local semantic embeddings via loopback Ollama (opt-in, 100% local).
+    Index {
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        ollama_url: Option<String>,
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         json: bool,
         #[arg(long)]
@@ -461,6 +480,8 @@ fn main() {
             limit,
             since_hours,
             kind,
+            semantic,
+            fts_only,
             json,
             workspace,
         } => run_unit(commands::cmd_search(
@@ -468,6 +489,24 @@ fn main() {
             limit,
             since_hours,
             &kind,
+            semantic,
+            fts_only,
+            json,
+            workspace.as_deref(),
+            &overrides,
+        )),
+        Commands::Index {
+            model,
+            ollama_url,
+            limit,
+            force,
+            json,
+            workspace,
+        } => run_unit(commands::cmd_index(
+            model.as_deref(),
+            ollama_url.as_deref(),
+            limit,
+            force,
             json,
             workspace.as_deref(),
             &overrides,

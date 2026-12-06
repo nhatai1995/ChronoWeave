@@ -9,8 +9,10 @@ use crate::cas::CasStore;
 use crate::compiler::{
     compile_capsule, egress_redact, estimate_tokens, sanitize_branch_name, CompileOptions,
 };
+use crate::config::SemanticConfig;
 use crate::db::{normalize_rel_path, search_memory};
 use crate::graph::WorkspaceInfo;
+use crate::semantic::{count_workspace_embeddings, ollama_embed, search_semantic_embeddings};
 
 const MAX_TIMELINE_LIMIT: usize = 500;
 const MAX_SEARCH_LIMIT: usize = 200;
@@ -167,12 +169,25 @@ pub struct SearchHit {
     pub score_source: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HybridMode {
+    /// Use semantic search if `semantic_cfg.enabled` is true.
+    Auto,
+    /// Attempt semantic search even if `semantic_cfg.enabled` is false (explicit `--semantic`).
+    ForceSemantic,
+    /// Use FTS5 only even if `semantic_cfg.enabled` is true (explicit `--fts-only`).
+    FtsOnly,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SearchResult {
     pub query: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub since_hours: Option<u32>,
     pub kind: String,
+    pub semantic_used: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semantic_fallback_reason: Option<String>,
     pub count: usize,
     pub hits: Vec<SearchHit>,
 }
@@ -713,6 +728,26 @@ pub fn query_search_hits(
     workspace_id: i64,
     query: &SearchQuery<'_>,
 ) -> rusqlite::Result<SearchResult> {
+    query_hybrid_search_hits(
+        conn,
+        workspace_id,
+        query,
+        &SemanticConfig::default(),
+        HybridMode::FtsOnly,
+    )
+}
+
+/// Hybrid FTS5 + Opt-in Local Ollama semantic search merged via Reciprocal Rank Fusion (RRF).
+/// Strictly fail-open: if Ollama is disabled, unreachable, or no embeddings exist, returns FTS5 hits.
+pub fn query_hybrid_search_hits(
+    conn: &Connection,
+    workspace_id: i64,
+    query: &SearchQuery<'_>,
+    semantic_cfg: &SemanticConfig,
+    mode: HybridMode,
+) -> rusqlite::Result<SearchResult> {
+    const RRF_K: f64 = 60.0;
+
     let trimmed = query.keyword.trim();
     let limit = query.limit.clamp(1, MAX_SEARCH_LIMIT);
     if trimmed.is_empty() {
@@ -720,6 +755,8 @@ pub fn query_search_hits(
             query: String::new(),
             since_hours: query.since_hours,
             kind: query.kind.as_str().to_string(),
+            semantic_used: false,
+            semantic_fallback_reason: None,
             count: 0,
             hits: Vec::new(),
         });
@@ -727,13 +764,93 @@ pub fn query_search_hits(
 
     let cutoff = cutoff_ms(query.now_ms, query.since_hours);
     let fetch_limit = limit.saturating_mul(4).clamp(50, 500);
-    let raw_hits = search_memory(conn, workspace_id, trimmed, fetch_limit)?;
+    let fts_raw = search_memory(conn, workspace_id, trimmed, fetch_limit)?;
 
-    let mut hits = Vec::new();
-    for (entity_type, entity_id, content) in raw_hits {
+    // Track RRF scores, source provenance, and raw content keyed by (entity_type, entity_id).
+    struct Candidate {
+        content: String,
+        rrf_score: f64,
+        from_fts: bool,
+        from_semantic: bool,
+    }
+    let mut merged: HashMap<(String, i64), Candidate> = HashMap::new();
+
+    for (idx, (entity_type, entity_id, content)) in fts_raw.into_iter().enumerate() {
         if !query.kind.matches(&entity_type) {
             continue;
         }
+        let rank_score = 1.0 / (RRF_K + (idx + 1) as f64);
+        let entry = merged
+            .entry((entity_type, entity_id))
+            .or_insert_with(|| Candidate {
+                content,
+                rrf_score: 0.0,
+                from_fts: false,
+                from_semantic: false,
+            });
+        entry.rrf_score += rank_score;
+        entry.from_fts = true;
+    }
+
+    let want_semantic = match mode {
+        HybridMode::Auto => semantic_cfg.enabled,
+        HybridMode::ForceSemantic => true,
+        HybridMode::FtsOnly => false,
+    };
+
+    let mut semantic_used = false;
+    let mut semantic_fallback_reason = None;
+
+    if want_semantic {
+        let indexed_count = count_workspace_embeddings(conn, workspace_id, &semantic_cfg.model);
+        if indexed_count == 0 {
+            semantic_fallback_reason = Some(format!(
+                "no embeddings indexed for model `{}` (run `cw index`)",
+                semantic_cfg.model
+            ));
+        } else {
+            match ollama_embed(semantic_cfg, trimmed) {
+                Ok(qvec) => {
+                    let sem_hits = search_semantic_embeddings(
+                        conn,
+                        workspace_id,
+                        &semantic_cfg.model,
+                        &qvec,
+                        fetch_limit,
+                    )?;
+                    semantic_used = true;
+                    for (idx, (entity_type, entity_id, _sim)) in sem_hits.into_iter().enumerate() {
+                        if !query.kind.matches(&entity_type) {
+                            continue;
+                        }
+                        let rank_score = 1.0 / (RRF_K + (idx + 1) as f64);
+                        if let Some(existing) = merged.get_mut(&(entity_type.clone(), entity_id)) {
+                            existing.rrf_score += rank_score;
+                            existing.from_semantic = true;
+                        } else if let Some(content) =
+                            lookup_fts_content(conn, workspace_id, &entity_type, entity_id)?
+                        {
+                            merged.insert(
+                                (entity_type, entity_id),
+                                Candidate {
+                                    content,
+                                    rrf_score: rank_score,
+                                    from_fts: false,
+                                    from_semantic: true,
+                                },
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    semantic_fallback_reason = Some(e);
+                }
+            }
+        }
+    }
+
+    let mut ranked_hits: Vec<(f64, SearchHit)> = Vec::new();
+    for ((entity_type, entity_id), cand) in merged {
         let (created_at_ms, source) =
             lookup_entity_meta(conn, workspace_id, &entity_type, entity_id)?;
         if let Some(min_ts) = cutoff {
@@ -744,7 +861,7 @@ pub fn query_search_hits(
             }
         }
         // Always redact full stored content BEFORE building a truncated preview.
-        let redacted = egress_redact(&content);
+        let redacted = egress_redact(&cand.content);
         let preview_lines = redacted
             .lines()
             .map(str::trim)
@@ -754,32 +871,73 @@ pub fn query_search_hits(
             .join(" | ");
         let preview = truncate_chars(&preview_lines, MAX_PREVIEW_CHARS);
 
-        hits.push(SearchHit {
-            entity_type,
-            entity_id,
-            created_at_ms,
-            created_at_utc: created_at_ms.map(format_utc_ms),
-            source: source.map(|s| egress_redact(&s)),
-            preview,
-            score_source: "fts5".to_string(),
-        });
+        let score_source = match (cand.from_fts, cand.from_semantic) {
+            (true, true) => "hybrid_rrf",
+            (false, true) => "semantic",
+            _ => "fts5",
+        }
+        .to_string();
+
+        ranked_hits.push((
+            cand.rrf_score,
+            SearchHit {
+                entity_type,
+                entity_id,
+                created_at_ms,
+                created_at_utc: created_at_ms.map(format_utc_ms),
+                source: source.map(|s| egress_redact(&s)),
+                preview,
+                score_source,
+            },
+        ));
     }
 
-    hits.sort_by(|a, b| {
-        b.created_at_ms
-            .unwrap_or(0)
-            .cmp(&a.created_at_ms.unwrap_or(0))
-            .then_with(|| b.entity_id.cmp(&a.entity_id))
+    ranked_hits.sort_by(|a, b| {
+        if semantic_used {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    b.1.created_at_ms
+                        .unwrap_or(0)
+                        .cmp(&a.1.created_at_ms.unwrap_or(0))
+                })
+                .then_with(|| b.1.entity_id.cmp(&a.1.entity_id))
+        } else {
+            b.1.created_at_ms
+                .unwrap_or(0)
+                .cmp(&a.1.created_at_ms.unwrap_or(0))
+                .then_with(|| b.1.entity_id.cmp(&a.1.entity_id))
+        }
     });
-    hits.truncate(limit);
+    ranked_hits.truncate(limit);
+
+    let hits: Vec<SearchHit> = ranked_hits.into_iter().map(|(_, h)| h).collect();
 
     Ok(SearchResult {
         query: trimmed.to_string(),
         since_hours: query.since_hours,
         kind: query.kind.as_str().to_string(),
+        semantic_used,
+        semantic_fallback_reason,
         count: hits.len(),
         hits,
     })
+}
+
+fn lookup_fts_content(
+    conn: &Connection,
+    workspace_id: i64,
+    entity_type: &str,
+    entity_id: i64,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT content FROM memory_fts
+         WHERE workspace_id = ?1 AND entity_type = ?2 AND entity_id = ?3
+         LIMIT 1",
+        params![workspace_id, entity_type, entity_id],
+        |r| r.get(0),
+    )
+    .optional()
 }
 
 fn lookup_entity_meta(
