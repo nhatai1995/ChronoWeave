@@ -584,7 +584,7 @@ mod unix_shell_tests {
                 "false\n",
                 "echo a >/dev/null && echo b >/dev/null\n",
                 "true | false\n",
-                "exit\n"
+                "exit 0\n"
             ),
             dbg = super::posix_single_quote(&dbg_path.to_string_lossy()),
             rc = super::posix_single_quote(&rc_path.to_string_lossy()),
@@ -671,7 +671,7 @@ mod unix_shell_tests {
                     "PROMPT_COMMAND=(_other_hook)\n",
                     ". {rc}\n",
                     "echo arr_ok >/dev/null\n",
-                    "exit\n"
+                    "exit 0\n"
                 ),
                 rc = super::posix_single_quote(&arr_rc_path.to_string_lossy()),
             );
