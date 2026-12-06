@@ -13,9 +13,21 @@ pub struct SingletonLock {
     _file: File,
 }
 
+fn is_same_dir(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    a.components().eq(b.components())
+}
+
 /// Ensures `dir` exists and restricts its permissions to `0700` (owner-only),
 /// avoiding modifying permissions on an existing `$HOME` directory.
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    let home = std::env::var_os("HOME");
+    ensure_private_dir_with_home(dir, home.as_deref().map(Path::new))
+}
+
+pub fn ensure_private_dir_with_home(dir: &Path, home: Option<&Path>) -> io::Result<()> {
     let existed = match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -29,7 +41,7 @@ pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
         Err(_) => false,
     };
     fs::create_dir_all(dir)?;
-    let is_home_root = std::env::var_os("HOME").is_some_and(|h| Path::new(&h) == dir);
+    let is_home_root = home.is_some_and(|h| is_same_dir(h, dir));
     if !existed || !is_home_root {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
@@ -108,5 +120,33 @@ pub fn acquire_singleton_lock(data_dir: &Path, pipe_path: &str) -> io::Result<Si
             }
             Err(TryLockError::Error(e)) => return Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    use super::ensure_private_dir_with_home;
+    use tempfile::TempDir;
+
+    #[test]
+    fn ensure_private_dir_normalizes_trailing_slash_on_home() {
+        let tmp = TempDir::new().unwrap();
+        let home_dir = tmp.path().join("fake_home");
+        fs::create_dir_all(&home_dir).unwrap();
+        fs::set_permissions(&home_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let home_with_slash = PathBuf::from(format!("{}/", home_dir.display()));
+        ensure_private_dir_with_home(&home_dir, Some(&home_with_slash)).unwrap();
+        let home_mode = fs::metadata(&home_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(home_mode, 0o755, "N6: must not chmod 0700 on $HOME with trailing slash");
+
+        let sub_dir = home_dir.join(".chronoweave");
+        ensure_private_dir_with_home(&sub_dir, Some(&home_with_slash)).unwrap();
+        let sub_mode = fs::metadata(&sub_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(sub_mode, 0o700, "data subdir should be restricted to 0700");
     }
 }

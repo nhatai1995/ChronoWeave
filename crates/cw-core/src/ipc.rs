@@ -24,6 +24,21 @@ pub fn pipe_short_name(data_dir: &Path) -> String {
     }
 }
 
+#[cfg(not(windows))]
+fn unix_uid_suffix(data_dir: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+
+    if let Some(uid) = std::env::var_os("HOME")
+        .and_then(|h| std::fs::metadata(h).ok())
+        .map(|m| m.uid())
+        .or_else(|| std::fs::metadata(data_dir).ok().map(|m| m.uid()))
+    {
+        uid.to_string()
+    } else {
+        "u".to_string()
+    }
+}
+
 /// Returns the full OS endpoint path for `chronoweave-daemon` IPC.
 pub fn pipe_full_path(data_dir: &Path) -> String {
     let short = pipe_short_name(data_dir);
@@ -34,13 +49,24 @@ pub fn pipe_full_path(data_dir: &Path) -> String {
     #[cfg(not(windows))]
     {
         let cand = data_dir.join(format!("{short}.sock"));
-        if cand.to_string_lossy().len() > 100 {
-            data_dir
-                .join("cw.sock")
-                .to_string_lossy()
-                .into_owned()
+        if cand.to_string_lossy().len() <= 100 {
+            return cand.to_string_lossy().into_owned();
+        }
+        let short_cw = data_dir.join("cw.sock");
+        if short_cw.to_string_lossy().len() <= 100 {
+            return short_cw.to_string_lossy().into_owned();
+        }
+        let hash12 = short
+            .strip_prefix("chronoweave-v1-")
+            .map(|s| &s[..s.len().min(12)])
+            .unwrap_or("cw");
+        let uid = unix_uid_suffix(data_dir);
+        let dir_name = format!("cw-{uid}-{hash12}");
+        let tmp_cand = std::env::temp_dir().join(&dir_name).join("cw.sock");
+        if tmp_cand.to_string_lossy().len() <= 100 {
+            tmp_cand.to_string_lossy().into_owned()
         } else {
-            cand.to_string_lossy().into_owned()
+            format!("/tmp/{dir_name}/cw.sock")
         }
     }
 }
@@ -101,4 +127,24 @@ pub struct DaemonResponse {
     pub uptime_secs: Option<u64>,
     #[serde(default)]
     pub version: Option<String>,
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::pipe_full_path;
+
+    #[test]
+    fn deep_data_dir_falls_back_within_sun_path_limit() {
+        let deep = PathBuf::from(format!("/tmp/{}/cw-data", "nested_dir_segment/".repeat(6)));
+        let sock = pipe_full_path(&deep);
+        assert!(
+            sock.len() <= 100,
+            "socket path exceeded 100 bytes ({}): {sock}",
+            sock.len()
+        );
+        assert!(sock.ends_with("/cw.sock"), "unexpected fallback path: {sock}");
+        assert_eq!(sock, pipe_full_path(&deep), "fallback socket path must be deterministic");
+    }
 }

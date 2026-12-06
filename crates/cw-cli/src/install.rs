@@ -479,7 +479,16 @@ pub(crate) fn write_atomic_with_backup(target: &Path, bytes: &[u8]) -> Result<()
     };
     let write_target = resolved_cow.as_ref();
 
-    let existing_bytes = fs::read(write_target).ok();
+    let existing_bytes = match fs::read(write_target) {
+        Ok(data) => Some(data),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(format!(
+                "failed to read existing file {} before backup: {e}",
+                write_target.display()
+            ));
+        }
+    };
     if existing_bytes.as_deref() == Some(bytes) {
         return Ok(());
     }
@@ -628,6 +637,40 @@ mod atomic_write_tests {
                 .file_type()
                 .is_symlink(),
             "R3: dangling .bak symlink should remain untouched"
+        );
+
+        // Backlog nit fix: unreadable file (EACCES) must return Err instead of overwriting without .bak.
+        let locked = tmp.path().join("locked.json");
+        fs::write(&locked, b"{\"keep\":true}\n").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&locked).is_err() {
+            let err = write_atomic_with_backup(&locked, b"{\"overwrite\":true}\n")
+                .expect_err("unreadable target should fail instead of silently dropping .bak");
+            assert!(
+                err.contains("failed to read existing file"),
+                "unexpected error: {err}"
+            );
+            assert!(!tmp.path().join("locked.json.bak").exists());
+        }
+        let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o600));
+    }
+}
+
+#[cfg(test)]
+mod cross_platform_atomic_tests {
+    use super::write_atomic_with_backup;
+    use tempfile::TempDir;
+
+    #[test]
+    fn write_atomic_errors_when_target_is_a_directory() {
+        let tmp = TempDir::new().unwrap();
+        let dir_target = tmp.path().join("already_a_dir");
+        std::fs::create_dir_all(&dir_target).unwrap();
+        let err = write_atomic_with_backup(&dir_target, b"hello")
+            .expect_err("directory target must error rather than overwrite without backup");
+        assert!(
+            err.contains("failed to read existing file"),
+            "unexpected error: {err}"
         );
     }
 }

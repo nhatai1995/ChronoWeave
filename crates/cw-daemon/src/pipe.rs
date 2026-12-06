@@ -37,6 +37,7 @@ pub struct BoundPipeListener {
 pub struct BoundPipeListener {
     pipe_path: String,
     listener: tokio::net::UnixListener,
+    expected_uid: u32,
 }
 
 #[cfg(windows)]
@@ -187,7 +188,7 @@ fn is_pipe_already_running(err: &io::Error) -> bool {
 
 #[cfg(not(windows))]
 pub fn bind_pipe_listener(pipe_path: &str) -> io::Result<BoundPipeListener> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::os::unix::net::UnixStream;
     use tokio::net::UnixListener;
 
@@ -228,9 +229,11 @@ pub fn bind_pipe_listener(pipe_path: &str) -> io::Result<BoundPipeListener> {
 
     let listener = UnixListener::bind(&sock_path)?;
     std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
+    let expected_uid = std::fs::metadata(&sock_path)?.uid();
     Ok(BoundPipeListener {
         pipe_path: pipe_path.to_string(),
         listener,
+        expected_uid,
     })
 }
 
@@ -250,6 +253,21 @@ pub async fn serve_pipe(
             res = bound.listener.accept() => {
                 match res {
                     Ok((stream, _)) => {
+                        match stream.peer_cred() {
+                            Ok(cred) if cred.uid() == bound.expected_uid => {}
+                            Ok(cred) => {
+                                warn!(
+                                    peer_uid = cred.uid(),
+                                    expected_uid = bound.expected_uid,
+                                    "rejecting unix socket connection from unexpected uid"
+                                );
+                                continue;
+                            }
+                            Err(e) => {
+                                warn!(err = %e, "failed reading peer credentials on unix socket");
+                                continue;
+                            }
+                        }
                         let permit = tokio::select! {
                             biased;
                             _ = shutdown_rx.changed() => break,
