@@ -153,7 +153,8 @@ fn antigravity_plugin_bundle_manifests_are_valid() {
             .join("chronoweave-context")
             .join("SKILL.md"),
     )
-    .unwrap();
+    .unwrap()
+    .replace("\r\n", "\n");
     assert!(skill_md.starts_with("---\nname: chronoweave-context\n"));
 }
 

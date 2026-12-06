@@ -401,10 +401,11 @@ impl WatcherManager {
                         gdir.join("rebase-merge"),
                         gdir.join("rebase-apply"),
                     ] {
-                        if gwatch.is_dir() && set.len() < MAX_LINUX_WATCH_DIRS {
-                            if watcher.watch(&gwatch, RecursiveMode::NonRecursive).is_ok() {
-                                set.insert(gwatch);
-                            }
+                        if gwatch.is_dir()
+                            && set.len() < MAX_LINUX_WATCH_DIRS
+                            && watcher.watch(&gwatch, RecursiveMode::NonRecursive).is_ok()
+                        {
+                            set.insert(gwatch);
                         }
                     }
                 }

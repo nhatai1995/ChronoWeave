@@ -70,6 +70,7 @@ pub fn acquire_singleton_lock(data_dir: &Path, pipe_path: &str) -> io::Result<Si
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .mode(0o600)
         .open(&lock_path)?;
     let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
