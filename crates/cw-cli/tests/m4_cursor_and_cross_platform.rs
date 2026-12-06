@@ -381,7 +381,18 @@ fn unix_shell_setup_bash_zsh_fish_idempotent_and_uninstall() {
         assert!(written.contains("# user "));
         assert!(written.contains("# >>> ChronoWeave Hook >>>"));
         assert!(written.contains(&format!("--source {shell}")));
-        assert!(written.contains("CW_EMIT_COMMAND="), "{shell} missing env-var emit");
+        if shell == "fish" {
+            assert!(
+                written.contains("set -lx CW_EMIT_COMMAND"),
+                "R1: fish hook must export CW_EMIT_COMMAND via `set -lx` instead of `env`"
+            );
+            assert!(
+                !written.contains("env CW_EMIT_COMMAND"),
+                "R1: fish hook must not leak CW_EMIT_COMMAND via `/usr/bin/env` argv"
+            );
+        } else {
+            assert!(written.contains("CW_EMIT_COMMAND="), "{shell} missing env-var emit");
+        }
         assert!(!written.contains("--command "), "{shell} leaked command onto argv");
         if shell == "bash" {
             assert!(written.contains("__cw_prompt_done"), "bash missing __cw_prompt_done");

@@ -382,7 +382,7 @@ __cw_ready=
 __cw_preexec() {{
   [ -n "${{__cw_ready:-}}" ] || return 0
   case "$BASH_COMMAND" in
-    __cw_precmd*|__cw_prompt_done*|*__CW_BIN*|*CW_EMIT_COMMAND*|*__cw_need_trap*|*__cw_format_debug_trap*|*__cw_debug_trap_cmd*) return 0 ;;
+    __cw_precmd*|__cw_prompt_done*|*__CW_BIN*|*CW_EMIT_COMMAND*|*__cw_need_trap*|*__cw_format_debug_trap*|*__cw_debug_trap_cmd*|*__cw_last_hist_raw*) return 0 ;;
   esac
   if [ -z "${{__cw_cmd_active:-}}" ]; then
     __cw_ready=
@@ -434,7 +434,7 @@ __cw_format_debug_trap() {{
     __cw_debug_trap_cmd='__cw_preexec'
   fi
 }}
-__cw_pc_trap='if [ -n "${{__cw_need_trap:-}}" ]; then __cw_need_trap=; __cw_format_debug_trap "$(trap -p DEBUG)"; [ -n "${{__cw_debug_trap_cmd:-}}" ] && trap "$__cw_debug_trap_cmd" DEBUG; __cw_debug_trap_cmd=; fi'
+__cw_pc_trap='if [ -n "${{__cw_need_trap:-}}" ]; then __cw_need_trap=; __cw_last_hist_raw=$(LC_ALL=C HISTTIMEFORMAT="" builtin history 1 2>/dev/null || true); __cw_format_debug_trap "$(trap -p DEBUG)"; [ -n "${{__cw_debug_trap_cmd:-}}" ] && trap "$__cw_debug_trap_cmd" DEBUG; __cw_debug_trap_cmd=; fi'
 if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null || true)" == "declare -a"* ]]; then
   __cw_new_pc=(__cw_precmd)
   if [ "${{#PROMPT_COMMAND[@]}}" -gt 0 ]; then
@@ -450,8 +450,8 @@ if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null || true)" == "declare -a"* ]]; th
   unset __cw_new_pc __cw_item
 else
   __cw_pc_clean="${{PROMPT_COMMAND:-}}"
-  __cw_pc_clean="${{__cw_pc_clean//;${{__cw_pc_trap}}/}}"
-  __cw_pc_clean="${{__cw_pc_clean//${{__cw_pc_trap}}/}}"
+  __cw_pc_clean=${{__cw_pc_clean//";$__cw_pc_trap"/}}
+  __cw_pc_clean=${{__cw_pc_clean//"$__cw_pc_trap"/}}
   __cw_pc_clean="${{__cw_pc_clean//__cw_precmd;/}}"
   __cw_pc_clean="${{__cw_pc_clean//;__cw_prompt_done/}}"
   __cw_pc_clean="${{__cw_pc_clean#__cw_precmd}}"
@@ -520,7 +520,8 @@ set -g __cw_bin {quoted}
 function __cw_preexec --on-event fish_preexec
     set -l __cw_cmd "$argv[1]"
     if test -n "$__cw_cmd"
-        env CW_EMIT_COMMAND="$__cw_cmd" $__cw_bin daemon emit --event start --source fish --cwd "$PWD" --session "fish-$fish_pid" </dev/null >/dev/null 2>&1 &
+        set -lx CW_EMIT_COMMAND "$__cw_cmd"
+        $__cw_bin daemon emit --event start --source fish --cwd "$PWD" --session "fish-$fish_pid" </dev/null >/dev/null 2>&1 &
         disown 2>/dev/null
     end
 end
@@ -532,7 +533,8 @@ function __cw_postexec --on-event fish_postexec
         if set -q CMD_DURATION
             set __cw_dur $CMD_DURATION
         end
-        env CW_EMIT_COMMAND="$__cw_cmd" $__cw_bin daemon emit --event end --source fish --cwd "$PWD" --session "fish-$fish_pid" --exit-code "$__cw_ec" --duration-ms "$__cw_dur" </dev/null >/dev/null 2>&1 &
+        set -lx CW_EMIT_COMMAND "$__cw_cmd"
+        $__cw_bin daemon emit --event end --source fish --cwd "$PWD" --session "fish-$fish_pid" --exit-code "$__cw_ec" --duration-ms "$__cw_dur" </dev/null >/dev/null 2>&1 &
         disown 2>/dev/null
     end
     return $__cw_ec
@@ -714,6 +716,95 @@ mod unix_shell_tests {
                 "C1 array PROMPT_COMMAND failed: {alog}"
             );
         }
+    }
+
+    #[test]
+    fn real_bash_hook_ignorespace_baseline_and_idempotent_resource() {
+        let tmp = TempDir::new().unwrap();
+        let log_path = tmp.path().join("emit_r4.log");
+        let fake_cw = make_fake_cw_script(tmp.path(), &log_path);
+        let snippet = build_unix_snippet(UnixShell::Bash, &fake_cw.to_string_lossy());
+        let rc_path = tmp.path().join("cw_bash_r4.sh");
+        fs::write(&rc_path, snippet).unwrap();
+
+        // R4: leading-space first command under HISTCONTROL=ignorespace must not inherit
+        // the prior history entry (`echo PREV_SESSION_CMD`).
+        // N1: re-sourcing 3 times must keep only a single copy of the trap block in PROMPT_COMMAND.
+        let script = format!(
+            concat!(
+                "set -o history\n",
+                "HISTCONTROL=ignorespace\n",
+                "_other_hook() {{ true; }}\n",
+                "PROMPT_COMMAND='_other_hook'\n",
+                "echo PREV_SESSION_CMD >/dev/null\n",
+                " . {rc}\n",
+                " false\n",
+                ". {rc}\n",
+                ". {rc}\n",
+                "printf 'PC_LINE=%s\\n' \"$PROMPT_COMMAND\"\n",
+                "exit 0\n"
+            ),
+            rc = super::posix_single_quote(&rc_path.to_string_lossy()),
+        );
+
+        let mut child = Command::new("bash")
+            .args(["--noprofile", "--norc", "-i"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn bash");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(
+            out.status.success(),
+            "bash exited non-zero: stderr={stderr}"
+        );
+
+        for _ in 0..20 {
+            let log = fs::read_to_string(&log_path).unwrap_or_default();
+            if log.contains("CMD=[false]") && log.contains("--exit-code 1") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        let log = fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            !log.contains("PREV_SESSION_CMD"),
+            "R4: first ignorespace command misattributed to previous history entry: {log}\nstderr={stderr}"
+        );
+        assert!(
+            log.contains("CMD=[false]") && log.contains("--exit-code 1"),
+            "R4: expected first ignorespace command `false` with exit-code 1: {log}\nstderr={stderr}"
+        );
+
+        let pc_line = stdout
+            .lines()
+            .find(|l| l.starts_with("PC_LINE="))
+            .unwrap_or("");
+        assert_eq!(
+            pc_line.matches("__cw_need_trap").count(),
+            1,
+            "N1: PROMPT_COMMAND grew after 3x re-source: {pc_line}\nstderr={stderr}"
+        );
+        assert_eq!(
+            pc_line.matches("__cw_precmd").count(),
+            1,
+            "N1: duplicate __cw_precmd in PROMPT_COMMAND: {pc_line}"
+        );
+        assert_eq!(
+            pc_line.matches("__cw_prompt_done").count(),
+            1,
+            "N1: duplicate __cw_prompt_done in PROMPT_COMMAND: {pc_line}"
+        );
     }
 
     #[test]
