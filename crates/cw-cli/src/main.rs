@@ -1,10 +1,12 @@
 mod commands;
 mod common;
+mod daemon_ctl;
 mod hook_antigravity;
 mod hook_claude;
 mod install;
 mod mcp_install;
 mod run_cmd;
+mod setup_ps;
 
 use std::path::PathBuf;
 
@@ -92,6 +94,22 @@ enum Commands {
         #[arg(long)]
         workspace: Option<PathBuf>,
     },
+    /// Installs PowerShell prompt hook (and optional build/test wrappers) and starts the daemon.
+    Setup {
+        #[arg(long)]
+        wrap_build: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        profile: Option<PathBuf>,
+        #[arg(long)]
+        no_start_daemon: bool,
+    },
+    /// Manages the background watcher & PowerShell pipe daemon.
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
     /// Removes ChronoWeave hooks (and optionally purges workspace data).
     Uninstall {
         #[arg(long, default_value = "claude-code")]
@@ -104,6 +122,8 @@ enum Commands {
         dry_run: bool,
         #[arg(long)]
         workspace: Option<PathBuf>,
+        #[arg(long)]
+        profile: Option<PathBuf>,
     },
     /// Prints the ChronoWeave CLI version tag.
     Version,
@@ -145,6 +165,18 @@ enum McpAction {
         #[arg(long)]
         workspace: Option<PathBuf>,
     },
+}
+
+#[derive(Subcommand)]
+enum DaemonAction {
+    /// Starts chronoweave-daemon silently in the background.
+    Start,
+    /// Stops a running chronoweave-daemon cleanly.
+    Stop,
+    /// Reports whether chronoweave-daemon is currently running.
+    Status,
+    /// Runs retention and CAS disk quota garbage collection now.
+    Gc,
 }
 
 fn main() {
@@ -238,22 +270,42 @@ fn main() {
             workspace.as_deref(),
             &overrides,
         )),
+        Commands::Setup {
+            wrap_build,
+            dry_run,
+            profile,
+            no_start_daemon,
+        } => run_unit(setup_ps::cmd_setup(
+            wrap_build,
+            dry_run,
+            profile.as_deref(),
+            no_start_daemon,
+            &overrides,
+        )),
+        Commands::Daemon { action } => match action {
+            DaemonAction::Start => run_unit(daemon_ctl::cmd_daemon_start(&overrides)),
+            DaemonAction::Stop => run_unit(daemon_ctl::cmd_daemon_stop()),
+            DaemonAction::Status => run_unit(daemon_ctl::cmd_daemon_status()),
+            DaemonAction::Gc => run_unit(daemon_ctl::cmd_daemon_gc(&overrides)),
+        },
         Commands::Uninstall {
             client,
             global,
             purge_data,
             dry_run,
             workspace,
+            profile,
         } => run_unit(install::uninstall_hooks(
             &client,
             global,
             purge_data,
             dry_run,
             workspace.as_deref(),
+            profile.as_deref(),
             &overrides,
         )),
         Commands::Version => {
-            println!("cw 0.1.0 (m1)");
+            println!("cw 0.1.0 (m3)");
             0
         }
     };

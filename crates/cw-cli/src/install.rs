@@ -144,8 +144,19 @@ pub fn uninstall_hooks(
     purge_data: bool,
     dry_run: bool,
     workspace: Option<&Path>,
+    profile: Option<&Path>,
     overrides: &CliOverrides,
 ) -> Result<(), String> {
+    if client.eq_ignore_ascii_case("all") {
+        uninstall_hooks("claude-code", global, false, dry_run, workspace, profile, overrides)?;
+        uninstall_hooks("antigravity", global, false, dry_run, workspace, profile, overrides)?;
+        uninstall_hooks("powershell", global, purge_data, dry_run, workspace, profile, overrides)?;
+        if !dry_run {
+            let _ = crate::daemon_ctl::cmd_daemon_stop();
+        }
+        return Ok(());
+    }
+
     if client.eq_ignore_ascii_case("claude-code") {
         let target = resolve_claude_settings_path(global, workspace)?;
         if target.exists() {
@@ -185,9 +196,14 @@ pub fn uninstall_hooks(
         } else {
             println!("No Antigravity hooks found at {}", target.display());
         }
+    } else if client.eq_ignore_ascii_case("powershell") {
+        crate::setup_ps::uninstall_powershell_hooks(dry_run, profile)?;
+        if !dry_run {
+            let _ = crate::daemon_ctl::cmd_daemon_stop();
+        }
     } else {
         return Err(format!(
-            "unsupported hook client `{client}` (supported: claude-code, antigravity)"
+            "unsupported hook client `{client}` (supported: claude-code, antigravity, powershell, all)"
         ));
     }
 

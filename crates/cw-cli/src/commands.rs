@@ -6,12 +6,16 @@ use cw_core::config::{data_dir, CliOverrides, CwConfig};
 use cw_core::db::{forget_by_path, forget_since, register_workspace};
 use cw_core::git::current_branch;
 use cw_core::graph::{
-    find_workspace, save_handoff, set_workspace_paused, workspace_stats,
+    find_workspace, reconcile_workspace_offline_changes, save_handoff, set_workspace_paused,
+    workspace_stats,
 };
+use cw_core::ipc::DaemonRequest;
 
 use crate::common::{
     now_ms, open_workspace_ctx, refresh_branch_if_present, require_registered_workspace,
 };
+use crate::daemon_ctl::{find_daemon_binary, send_daemon_request};
+use crate::setup_ps::is_powershell_hook_installed;
 
 pub fn cmd_init(path: Option<&Path>, overrides: &CliOverrides) -> Result<(), String> {
     let mut ctx = open_workspace_ctx(path, overrides)?;
@@ -74,7 +78,31 @@ pub fn cmd_resume(workspace: Option<&Path>, overrides: &CliOverrides) -> Result<
     let mut ctx = open_workspace_ctx(workspace, overrides)?;
     let ws = require_registered_workspace(&ctx)?;
     set_workspace_paused(&mut ctx.conn, ws.id, false).map_err(|e| e.to_string())?;
-    println!("Resumed ChronoWeave tracking for {}", ctx.workspace_root.display());
+
+    let ws_str = ctx.workspace_root.to_string_lossy().into_owned();
+    let reconciled = match send_daemon_request(
+        &ctx.data_dir,
+        &DaemonRequest::Reconcile { workspace: ws_str },
+        1000,
+    ) {
+        Ok(resp) if resp.ok => resp.message,
+        _ => {
+            let n = reconcile_workspace_offline_changes(
+                &mut ctx.conn,
+                &ctx.cas,
+                ws.id,
+                &ctx.workspace_root,
+                now_ms(),
+            )
+            .map_err(|e| format!("offline reconciliation failed: {e}"))?;
+            format!("reconciled {n} offline changes")
+        }
+    };
+
+    println!(
+        "Resumed ChronoWeave tracking for {} ({reconciled})",
+        ctx.workspace_root.display()
+    );
     Ok(())
 }
 
@@ -301,6 +329,28 @@ pub fn cmd_doctor(workspace: Option<&Path>, overrides: &CliOverrides) -> bool {
         println!("[OK] mcp binary: {mcp_name} found alongside cw");
     } else {
         println!("[WARN] mcp binary: {mcp_name} not found alongside cw");
+    }
+
+    if find_daemon_binary().is_some() {
+        println!("[OK] daemon binary: chronoweave-daemon found alongside cw");
+    } else {
+        println!("[WARN] daemon binary: chronoweave-daemon not found alongside cw");
+    }
+
+    match send_daemon_request(&ctx.data_dir, &DaemonRequest::Status, 250) {
+        Ok(resp) if resp.ok => println!(
+            "[OK] daemon: {} (pid={}, watched_workspaces={})",
+            resp.message,
+            resp.pid.unwrap_or(0),
+            resp.watched_workspaces.unwrap_or(0)
+        ),
+        _ => println!("[WARN] daemon: stopped (run `cw daemon start` or `cw setup`)"),
+    }
+
+    if let Some(ps_path) = is_powershell_hook_installed() {
+        println!("[OK] powershell hook: installed in {}", ps_path.display());
+    } else {
+        println!("[WARN] powershell hook: not found (run `cw setup`)");
     }
 
     healthy
