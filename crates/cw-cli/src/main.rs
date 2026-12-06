@@ -94,6 +94,44 @@ enum Commands {
         #[arg(long)]
         no_diffs: bool,
     },
+    /// Shows a unified causal timeline of edits, commands, failures, handoffs, and checkpoints.
+    Log {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        since_hours: Option<u32>,
+        #[arg(long, default_value = "all")]
+        kind: String,
+        #[arg(long)]
+        file: Option<String>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// Searches causal memory (FTS5 trigram + short-keyword fallback) across errors, commands, files, and handoffs.
+    Search {
+        query: String,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        since_hours: Option<u32>,
+        #[arg(long, default_value = "all")]
+        kind: String,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// Shows workspace activity, REVERTED counts, source breakdown, storage usage, and capsule token metrics.
+    Stats {
+        #[arg(long)]
+        since_hours: Option<u32>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
     /// Checks SQLite WAL, CAS quotas, workspace status, and installed hooks.
     Doctor {
         #[arg(long)]
@@ -400,6 +438,48 @@ fn main() {
             tokens,
             workspace.as_deref(),
             no_diffs,
+            &overrides,
+        )),
+        Commands::Log {
+            limit,
+            since_hours,
+            kind,
+            file,
+            json,
+            workspace,
+        } => run_unit(commands::cmd_log(
+            limit,
+            since_hours,
+            &kind,
+            file.as_deref(),
+            json,
+            workspace.as_deref(),
+            &overrides,
+        )),
+        Commands::Search {
+            query,
+            limit,
+            since_hours,
+            kind,
+            json,
+            workspace,
+        } => run_unit(commands::cmd_search(
+            &query,
+            limit,
+            since_hours,
+            &kind,
+            json,
+            workspace.as_deref(),
+            &overrides,
+        )),
+        Commands::Stats {
+            since_hours,
+            json,
+            workspace,
+        } => run_unit(commands::cmd_stats(
+            since_hours,
+            json,
+            workspace.as_deref(),
             &overrides,
         )),
         Commands::Doctor { workspace } => {

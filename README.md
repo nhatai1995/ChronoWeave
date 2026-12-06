@@ -107,7 +107,11 @@ cw checkpoint --list
 cw rollback --dry-run
 cw rollback <checkpoint-id-or-label>
 
-# Inspect capsule & health
+# Inspect timeline, search memory, view stats, capsule & health
+cw log --limit 20
+cw log --kind failures --json
+cw search "E0425" --since-hours 48
+cw stats
 cw capsule
 cw doctor
 

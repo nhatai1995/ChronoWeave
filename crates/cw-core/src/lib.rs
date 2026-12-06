@@ -8,4 +8,5 @@ pub mod gc;
 pub mod git;
 pub mod graph;
 pub mod ipc;
+pub mod query;
 pub mod redactor;

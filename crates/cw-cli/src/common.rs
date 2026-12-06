@@ -68,6 +68,41 @@ pub fn open_workspace_ctx(
     })
 }
 
+/// Read-only workspace opener for inspection commands (`cw log`, `cw search`, `cw stats`).
+/// Never creates `graph.db` and never acquires a SQLite write lock.
+pub fn open_workspace_ctx_readonly(
+    start: Option<&Path>,
+    overrides: &CliOverrides,
+) -> Result<WorkspaceCtx, String> {
+    let dir = data_dir().map_err(|e| format!("data_dir error: {e}"))?;
+    let cfg = CwConfig::load_default(overrides).map_err(|e| format!("config error: {e}"))?;
+    let workspace_root =
+        resolve_workspace_root(start).map_err(|e| format!("workspace path error: {e}"))?;
+    let norm_root =
+        normalize_path(&workspace_root).map_err(|e| format!("normalize workspace error: {e}"))?;
+
+    let db_path = dir.join("graph.db");
+    if !db_path.exists() {
+        return Err(format!(
+            "workspace `{}` is not initialized; run `cw init` first",
+            workspace_root.display()
+        ));
+    }
+
+    let conn = open_db_readonly(&db_path, cfg.busy_timeout_ms)
+        .map_err(|e| format!("open db readonly error: {e}"))?;
+    let cas = CasStore::new(dir.join("objects"), cfg.max_file_bytes);
+
+    Ok(WorkspaceCtx {
+        data_dir: dir,
+        cfg,
+        workspace_root,
+        norm_root,
+        conn,
+        cas,
+    })
+}
+
 /// Fast hook-oriented DB opener:
 /// - Never creates `graph.db` if not initialized (`Ok(None)`).
 /// - Uses short bounded `busy_timeout` (<= 200 ms) to prevent multi-second hangs (`C1`).

@@ -6,16 +6,21 @@ use cw_core::checkpoint::{
 };
 use cw_core::compiler::{compile_capsule, estimate_tokens, CompileOptions};
 use cw_core::config::{data_dir, CliOverrides, CwConfig};
-use cw_core::db::{forget_by_path, forget_since, register_workspace};
+use cw_core::db::{forget_by_path, forget_since, normalize_rel_path, register_workspace};
 use cw_core::git::current_branch;
 use cw_core::graph::{
     find_workspace, reconcile_workspace_offline_changes, save_handoff, set_workspace_paused,
     workspace_stats,
 };
 use cw_core::ipc::DaemonRequest;
+use cw_core::query::{
+    format_relative_age, query_detailed_stats, query_search_hits, query_timeline, SearchKindFilter,
+    SearchQuery, TimelineKindFilter, TimelineQuery,
+};
 
 use crate::common::{
-    now_ms, open_workspace_ctx, refresh_branch_if_present, require_registered_workspace,
+    now_ms, open_workspace_ctx, open_workspace_ctx_readonly, refresh_branch_if_present,
+    require_registered_workspace, safe_rel_path,
 };
 use crate::daemon_ctl::{
     find_daemon_binary, send_daemon_request, send_daemon_request_detailed, DaemonIpcError,
@@ -69,6 +74,285 @@ pub fn cmd_capsule(
         estimate_tokens(&capsule),
         max_tokens
     );
+    Ok(())
+}
+
+fn validate_filter_rel_path(workspace_root: &Path, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--file path must not be empty".to_string());
+    }
+    if let Some(rel) = safe_rel_path(workspace_root, trimmed) {
+        return Ok(rel);
+    }
+    // Allow historical/deleted relative paths strictly inside the workspace (no traversal or drives).
+    let p = Path::new(trimmed);
+    if p.is_absolute()
+        || trimmed.contains(':')
+        || p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "refusing file path outside workspace: `{trimmed}`"
+        ));
+    }
+    let norm = normalize_rel_path(trimmed);
+    if norm.is_empty() || norm == "." {
+        return Err(format!("invalid relative file path: `{trimmed}`"));
+    }
+    Ok(norm)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_log(
+    limit: usize,
+    since_hours: Option<u32>,
+    kind_raw: &str,
+    file: Option<&str>,
+    json_out: bool,
+    workspace: Option<&Path>,
+    overrides: &CliOverrides,
+) -> Result<(), String> {
+    let kind = TimelineKindFilter::parse(kind_raw)?;
+    let ctx = open_workspace_ctx_readonly(workspace, overrides)?;
+    let ws = require_registered_workspace(&ctx)?;
+    let rel_filter = match file {
+        Some(raw) => Some(validate_filter_rel_path(&ctx.workspace_root, raw)?),
+        None => None,
+    };
+
+    let now = now_ms();
+    let entries = query_timeline(
+        &ctx.conn,
+        ws.id,
+        &TimelineQuery {
+            limit,
+            since_hours,
+            now_ms: now,
+            kind,
+            rel_path: rel_filter.as_deref(),
+        },
+    )
+    .map_err(|e| format!("query timeline failed: {e}"))?;
+
+    if json_out {
+        let payload = serde_json::json!({
+            "workspace_id": ws.id,
+            "workspace": ctx.workspace_root.display().to_string(),
+            "kind": kind.as_str(),
+            "since_hours": since_hours,
+            "file": rel_filter,
+            "count": entries.len(),
+            "entries": entries,
+        });
+        let text = serde_json::to_string_pretty(&payload)
+            .map_err(|e| format!("serialize json failed: {e}"))?;
+        println!("{text}");
+        return Ok(());
+    }
+
+    if entries.is_empty() {
+        println!(
+            "No causal timeline entries for {} (kind={}).",
+            ctx.workspace_root.display(),
+            kind.as_str()
+        );
+        return Ok(());
+    }
+
+    for entry in &entries {
+        let age = format_relative_age(now, entry.created_at_ms);
+        let src = entry.source.as_deref().unwrap_or("-");
+        let mut tags = Vec::new();
+        if let Some(ref st) = entry.status {
+            if entry.kind == "cmd" {
+                if let Some(code) = entry.exit_code {
+                    tags.push(format!("{st} exit={code}"));
+                } else {
+                    tags.push(st.clone());
+                }
+            }
+        }
+        if let Some(dur) = entry.duration_ms {
+            if dur > 0 {
+                tags.push(format!("{dur}ms"));
+            }
+        }
+        if let Some(rev_by) = entry.reverted_by_rev_id {
+            tags.push(format!("REVERTED by rev #{rev_by}"));
+        }
+        let tag_str = if tags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", tags.join(", "))
+        };
+        println!(
+            "{} ({:>8})  {:10} #{:<5} ({})  {}{}",
+            entry.created_at_utc, age, entry.kind, entry.id, src, entry.summary, tag_str
+        );
+        if let Some(ref err_line) = entry.error_excerpt {
+            println!("    error: {err_line}");
+        }
+        if !entry.causal_links.is_empty() {
+            let links = entry
+                .causal_links
+                .iter()
+                .map(|l| format!("{}->{}#{}", l.relation, l.peer_type, l.peer_id))
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("    links: {links}");
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_search(
+    query: &str,
+    limit: usize,
+    since_hours: Option<u32>,
+    kind_raw: &str,
+    json_out: bool,
+    workspace: Option<&Path>,
+    overrides: &CliOverrides,
+) -> Result<(), String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err("search query must not be empty".to_string());
+    }
+    let kind = SearchKindFilter::parse(kind_raw)?;
+    let ctx = open_workspace_ctx_readonly(workspace, overrides)?;
+    let ws = require_registered_workspace(&ctx)?;
+
+    let now = now_ms();
+    let result = query_search_hits(
+        &ctx.conn,
+        ws.id,
+        &SearchQuery {
+            keyword: trimmed,
+            limit,
+            since_hours,
+            now_ms: now,
+            kind,
+        },
+    )
+    .map_err(|e| format!("search memory failed: {e}"))?;
+
+    if json_out {
+        let text = serde_json::to_string_pretty(&result)
+            .map_err(|e| format!("serialize json failed: {e}"))?;
+        println!("{text}");
+        return Ok(());
+    }
+
+    if result.hits.is_empty() {
+        println!("No causal memory matches for `{trimmed}`.");
+        return Ok(());
+    }
+
+    println!(
+        "Found {} match(es) for `{}` (kind={}):",
+        result.count, result.query, result.kind
+    );
+    for hit in &result.hits {
+        let ts = hit.created_at_utc.as_deref().unwrap_or("unknown-time");
+        let age = hit
+            .created_at_ms
+            .map(|t| format!(" ({})", format_relative_age(now, t)))
+            .unwrap_or_default();
+        let src = hit.source.as_deref().unwrap_or("-");
+        println!(
+            "- [{} #{}] {}{} ({}): {}",
+            hit.entity_type, hit.entity_id, ts, age, src, hit.preview
+        );
+    }
+    Ok(())
+}
+
+pub fn cmd_stats(
+    since_hours: Option<u32>,
+    json_out: bool,
+    workspace: Option<&Path>,
+    overrides: &CliOverrides,
+) -> Result<(), String> {
+    let ctx = open_workspace_ctx_readonly(workspace, overrides)?;
+    let ws = require_registered_workspace(&ctx)?;
+    let db_path = ctx.data_dir.join("graph.db");
+    let stats = query_detailed_stats(
+        &ctx.conn,
+        &ctx.cas,
+        &db_path,
+        &ws,
+        since_hours,
+        now_ms(),
+        ctx.cfg.default_capsule_tokens,
+    )
+    .map_err(|e| format!("compute workspace stats failed: {e}"))?;
+
+    if json_out {
+        let text = serde_json::to_string_pretty(&stats)
+            .map_err(|e| format!("serialize json failed: {e}"))?;
+        println!("{text}");
+        return Ok(());
+    }
+
+    let window_label = since_hours
+        .map(|h| format!("last {h}h"))
+        .unwrap_or_else(|| "all time".to_string());
+    println!(
+        "Workspace #{}: {} (branch={}, paused={}, window={})",
+        stats.workspace_id,
+        ctx.workspace_root.display(),
+        stats.branch,
+        stats.paused,
+        window_label
+    );
+    println!(
+        "Revisions : {} total ({} REVERTED dead ends)",
+        stats.revisions_total, stats.reverted_revisions
+    );
+    println!(
+        "Commands  : {} total ({} passed, {} failed, {} resolved, {} flaky)",
+        stats.commands_total,
+        stats.commands_passed,
+        stats.commands_failed,
+        stats.commands_resolved,
+        stats.commands_flaky
+    );
+    println!(
+        "Context   : {} causal links, {} checkpoints, {} handoffs, {} sessions",
+        stats.causal_links_total,
+        stats.checkpoints_total,
+        stats.handoffs_total,
+        stats.sessions_total
+    );
+    println!(
+        "Capsule   : ~{} / {} estimated tokens",
+        stats.capsule_estimated_tokens, stats.capsule_budget_tokens
+    );
+    println!(
+        "Storage   : CAS {:.2} MB, DB+WAL {:.2} MB",
+        stats.cas_bytes as f64 / (1024.0 * 1024.0),
+        stats.db_bytes as f64 / (1024.0 * 1024.0)
+    );
+    if !stats.sources.is_empty() {
+        let summary = stats
+            .sources
+            .iter()
+            .map(|s| format!("{} ({}e/{}c)", s.source, s.revisions, s.commands))
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("Sources   : {summary}");
+    }
+    if !stats.top_files.is_empty() {
+        println!("Top files :");
+        for f in &stats.top_files {
+            println!(
+                "  - {} ({} revs, {} reverted, +{}/-{})",
+                f.rel_path, f.revisions, f.reverted, f.lines_added, f.lines_removed
+            );
+        }
+    }
     Ok(())
 }
 
