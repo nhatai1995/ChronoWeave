@@ -114,8 +114,9 @@ fn send_blocking(
         }
     };
 
-    verify_pipe_server_same_user(file.as_raw_handle() as _)
+    let server_pid = verify_pipe_server_same_user(file.as_raw_handle() as _)
         .map_err(DaemonIpcError::AccessDenied)?;
+    let _ = server_pid;
 
     file.write_all(payload.as_bytes())
         .map_err(|e| DaemonIpcError::Other(format!("failed writing daemon request: {e}")))?;
@@ -137,7 +138,7 @@ fn send_blocking(
 }
 
 #[cfg(windows)]
-fn verify_pipe_server_same_user(pipe_handle: windows_sys::Win32::Foundation::HANDLE) -> Result<(), String> {
+fn verify_pipe_server_same_user(pipe_handle: windows_sys::Win32::Foundation::HANDLE) -> Result<u32, String> {
     use std::ffi::c_void;
     use std::ptr;
 
@@ -238,7 +239,126 @@ fn verify_pipe_server_same_user(pipe_handle: windows_sys::Win32::Foundation::HAN
             "SECURITY VIOLATION: refusing named pipe server (pid={server_pid}) owned by another user"
         ));
     }
-    Ok(())
+    Ok(server_pid)
+}
+
+#[cfg(windows)]
+struct ProcHandleGuard(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+unsafe impl Send for ProcHandleGuard {}
+
+#[cfg(windows)]
+impl Drop for ProcHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn send_stop_with_proc_handle(
+    dir: &Path,
+    timeout_ms: u64,
+) -> Result<(DaemonResponse, u32, Option<ProcHandleGuard>), DaemonIpcError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+
+    let endpoint = pipe_full_path(dir);
+    let mut payload = serde_json::to_string(&DaemonRequest::Stop)
+        .map_err(|e| DaemonIpcError::Other(e.to_string()))?;
+    payload.push('\n');
+
+    let wait_ms = timeout_ms.max(200);
+    let (tx, rx) =
+        mpsc::sync_channel::<Result<(DaemonResponse, u32, Option<ProcHandleGuard>), DaemonIpcError>>(1);
+
+    thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        let res = (|| {
+            let mut file = loop {
+                match OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+                    .open(&endpoint)
+                {
+                    Ok(f) => break f,
+                    Err(e) if is_pipe_busy(&e) => {
+                        if Instant::now() < deadline {
+                            thread::sleep(Duration::from_millis(10));
+                        } else {
+                            return Err(DaemonIpcError::TimedOut(format!(
+                                "daemon pipe `{endpoint}` busy past {wait_ms} ms deadline"
+                            )));
+                        }
+                    }
+                    Err(e)
+                        if e.kind() == io::ErrorKind::PermissionDenied
+                            || e.raw_os_error() == Some(5) =>
+                    {
+                        return Err(DaemonIpcError::AccessDenied(format!(
+                            "daemon pipe `{endpoint}` access denied (held by another principal or elevated process): {e}"
+                        )));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(2) => {
+                        return Err(DaemonIpcError::NotRunning(format!(
+                            "daemon pipe `{endpoint}` not found: {e}"
+                        )));
+                    }
+                    Err(e) => {
+                        return Err(DaemonIpcError::Other(format!(
+                            "daemon pipe `{endpoint}` unavailable: {e}"
+                        )));
+                    }
+                }
+            };
+
+            let server_pid = verify_pipe_server_same_user(file.as_raw_handle() as _)
+                .map_err(DaemonIpcError::AccessDenied)?;
+
+            // Acquire SYNCHRONIZE handle BEFORE sending Stop so PID reuse or fast exit cannot race.
+            let raw_proc = if server_pid != 0 {
+                unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, server_pid) }
+            } else {
+                std::ptr::null_mut()
+            };
+            let proc_guard = if raw_proc.is_null() {
+                None
+            } else {
+                Some(ProcHandleGuard(raw_proc))
+            };
+
+            file.write_all(payload.as_bytes())
+                .map_err(|e| DaemonIpcError::Other(format!("failed writing daemon request: {e}")))?;
+            file.flush()
+                .map_err(|e| DaemonIpcError::Other(format!("failed flushing daemon request: {e}")))?;
+
+            let mut reader = BufReader::new(file);
+            let mut line = String::new();
+            reader
+                .read_line(&mut line)
+                .map_err(|e| DaemonIpcError::Other(format!("failed reading daemon response: {e}")))?;
+            if line.trim().is_empty() {
+                return Err(DaemonIpcError::Other(
+                    "daemon closed connection without response".to_string(),
+                ));
+            }
+            let resp = serde_json::from_str::<DaemonResponse>(line.trim())
+                .map_err(|e| DaemonIpcError::Other(format!("invalid daemon response JSON: {e}")))?;
+            Ok((resp, server_pid, proc_guard))
+        })();
+        let _ = tx.send(res);
+    });
+
+    rx.recv_timeout(Duration::from_millis(wait_ms.saturating_add(250)))
+        .map_err(|_| DaemonIpcError::TimedOut(format!("daemon IPC timed out after {wait_ms} ms")))?
 }
 
 #[cfg(not(windows))]
@@ -474,39 +594,13 @@ pub fn cmd_daemon_start(overrides: &CliOverrides) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn wait_for_pid_exit(pid: u32, timeout_ms: u32) -> Result<(), String> {
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_INVALID_PARAMETER, HANDLE, WAIT_OBJECT_0,
-    };
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
-    };
-
-    if pid == 0 {
-        return Ok(());
-    }
-
-    struct ProcGuard(HANDLE);
-    impl Drop for ProcGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    CloseHandle(self.0);
-                }
-            }
-        }
-    }
-
-    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
-    if handle.is_null() {
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
-            // Process already exited before OpenProcess ran.
-            return Ok(());
-        }
-        return Err(format!("OpenProcess(SYNCHRONIZE, pid={pid}) failed: {err}"));
-    }
-    let _guard = ProcGuard(handle);
+fn wait_for_handle_exit(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    pid: u32,
+    timeout_ms: u32,
+) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
     let wait_res = unsafe { WaitForSingleObject(handle, timeout_ms) };
     if wait_res == WAIT_OBJECT_0 {
@@ -518,50 +612,118 @@ fn wait_for_pid_exit(pid: u32, timeout_ms: u32) -> Result<(), String> {
     }
 }
 
+#[cfg(windows)]
+fn wait_for_pid_exit(pid: u32, timeout_ms: u32) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+
+    if pid == 0 {
+        return Err("invalid daemon pid 0".to_string());
+    }
+
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            // Process already exited before OpenProcess ran.
+            return Ok(());
+        }
+        return Err(format!("OpenProcess(SYNCHRONIZE, pid={pid}) failed: {err}"));
+    }
+    let guard = ProcHandleGuard(handle);
+    wait_for_handle_exit(guard.0, pid, timeout_ms)
+}
+
+fn poll_pipe_until_stopped(dir: &Path, pid: u32, timeout_ms: u64) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    while Instant::now() < deadline {
+        match send_daemon_request_detailed(dir, &DaemonRequest::Ping, 200) {
+            Err(DaemonIpcError::NotRunning(_)) => return Ok(()),
+            Err(DaemonIpcError::AccessDenied(e)) => {
+                return Err(format!("cannot verify daemon shutdown: {e}"));
+            }
+            Ok(_) | Err(DaemonIpcError::TimedOut(_)) | Err(DaemonIpcError::Other(_)) => {
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    Err(format!(
+        "timed out waiting for chronoweave-daemon (pid={pid}) to stop; binary may still be running"
+    ))
+}
+
 pub fn cmd_daemon_stop() -> Result<(), String> {
     let dir = data_dir().map_err(|e| format!("data_dir error: {e}"))?;
-    match send_daemon_request_detailed(&dir, &DaemonRequest::Stop, 1500) {
-        Ok(resp) => {
-            let pid = resp.pid.unwrap_or(0);
-            #[cfg(windows)]
-            {
-                wait_for_pid_exit(pid, 5000)?;
+    #[cfg(windows)]
+    {
+        match send_stop_with_proc_handle(&dir, 1500) {
+            Ok((resp, server_pid, proc_handle)) => {
+                let pid = if server_pid != 0 {
+                    server_pid
+                } else {
+                    resp.pid.unwrap_or(0)
+                };
+                if let Some(guard) = proc_handle {
+                    wait_for_handle_exit(guard.0, pid, 5000)?;
+                } else if pid == 0 || wait_for_pid_exit(pid, 5000).is_err() {
+                    poll_pipe_until_stopped(&dir, pid, 5000)?;
+                }
                 println!("Stopped chronoweave-daemon cleanly (pid={pid}).");
                 Ok(())
             }
-            #[cfg(not(windows))]
-            {
-                let deadline = Instant::now() + Duration::from_millis(5000);
-                while Instant::now() < deadline {
-                    match send_daemon_request_detailed(&dir, &DaemonRequest::Ping, 200) {
-                        Err(DaemonIpcError::NotRunning(_)) => {
-                            println!("Stopped chronoweave-daemon cleanly (pid={pid}).");
-                            return Ok(());
-                        }
-                        Err(DaemonIpcError::AccessDenied(e)) => {
-                            return Err(format!("cannot verify daemon shutdown: {e}"));
-                        }
-                        Ok(_) | Err(DaemonIpcError::TimedOut(_)) | Err(DaemonIpcError::Other(_)) => {
-                            thread::sleep(Duration::from_millis(50));
-                        }
-                    }
-                }
-                Err(format!(
-                    "timed out waiting for chronoweave-daemon (pid={pid}) to stop; binary may still be running"
-                ))
+            Err(DaemonIpcError::NotRunning(_)) => {
+                println!("chronoweave-daemon is not running.");
+                Ok(())
             }
+            Err(DaemonIpcError::AccessDenied(e)) => {
+                Err(format!("cannot stop chronoweave-daemon: {e}"))
+            }
+            Err(DaemonIpcError::TimedOut(e)) => Err(format!(
+                "timed out communicating with chronoweave-daemon ({e}); daemon may still be running"
+            )),
+            Err(DaemonIpcError::Other(e)) => Err(format!("failed stopping chronoweave-daemon: {e}")),
         }
-        Err(DaemonIpcError::NotRunning(_)) => {
-            println!("chronoweave-daemon is not running.");
-            Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        match send_daemon_request_detailed(&dir, &DaemonRequest::Stop, 1500) {
+            Ok(resp) => {
+                let pid = resp.pid.unwrap_or(0);
+                poll_pipe_until_stopped(&dir, pid, 5000)?;
+                println!("Stopped chronoweave-daemon cleanly (pid={pid}).");
+                Ok(())
+            }
+            Err(DaemonIpcError::NotRunning(_)) => {
+                println!("chronoweave-daemon is not running.");
+                Ok(())
+            }
+            Err(DaemonIpcError::AccessDenied(e)) => {
+                Err(format!("cannot stop chronoweave-daemon: {e}"))
+            }
+            Err(DaemonIpcError::TimedOut(e)) => Err(format!(
+                "timed out communicating with chronoweave-daemon ({e}); daemon may still be running"
+            )),
+            Err(DaemonIpcError::Other(e)) => Err(format!("failed stopping chronoweave-daemon: {e}")),
         }
-        Err(DaemonIpcError::AccessDenied(e)) => {
-            Err(format!("cannot stop chronoweave-daemon: {e}"))
-        }
-        Err(DaemonIpcError::TimedOut(e)) => Err(format!(
-            "timed out communicating with chronoweave-daemon ({e}); daemon may still be running"
-        )),
-        Err(DaemonIpcError::Other(e)) => Err(format!("failed stopping chronoweave-daemon: {e}")),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::wait_for_pid_exit;
+
+    #[test]
+    fn wait_for_pid_exit_rejects_zero_and_waits_for_child_process() {
+        assert!(wait_for_pid_exit(0, 100).is_err());
+
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "exit", "0"])
+            .spawn()
+            .expect("spawn cmd");
+        let pid = child.id();
+        let wait_res = wait_for_pid_exit(pid, 5000);
+        let _ = child.wait();
+        assert!(wait_res.is_ok(), "wait_for_pid_exit failed: {wait_res:?}");
     }
 }
 

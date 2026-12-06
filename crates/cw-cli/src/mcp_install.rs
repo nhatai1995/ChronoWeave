@@ -110,7 +110,7 @@ fn user_home_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "could not determine home directory".to_string())
 }
 
-fn resolve_mcp_exe_path() -> String {
+pub(crate) fn resolve_mcp_exe_path() -> String {
     let bin_name = if cfg!(windows) {
         "chronoweave-mcp.exe"
     } else {

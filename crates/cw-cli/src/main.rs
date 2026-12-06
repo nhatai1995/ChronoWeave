@@ -5,6 +5,7 @@ mod hook_antigravity;
 mod hook_claude;
 mod install;
 mod mcp_install;
+mod plugin_install;
 mod run_cmd;
 mod setup_ps;
 
@@ -44,6 +45,11 @@ enum Commands {
     Mcp {
         #[command(subcommand)]
         action: McpAction,
+    },
+    /// Installs the Antigravity ChronoWeave plugin bundle with absolute binary paths.
+    Plugin {
+        #[command(subcommand)]
+        action: PluginAction,
     },
     /// Executes a command while teeing stdout/stderr and recording causal links.
     Run {
@@ -195,6 +201,17 @@ enum McpAction {
 }
 
 #[derive(Subcommand)]
+enum PluginAction {
+    /// Copies the Antigravity plugin bundle into <target> with absolute `cw` and `chronoweave-mcp` paths.
+    Install {
+        #[arg(long)]
+        target: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum DaemonAction {
     /// Starts chronoweave-daemon silently in the background.
     Start,
@@ -250,6 +267,11 @@ fn main() {
                 global,
                 workspace.as_deref(),
             )),
+        },
+        Commands::Plugin { action } => match action {
+            PluginAction::Install { target, dry_run } => {
+                run_unit(plugin_install::install_plugin(target.as_deref(), dry_run))
+            }
         },
         Commands::Run { no_checkpoint, cmd } => {
             run_cmd::execute_run(&cmd, no_checkpoint, &overrides)

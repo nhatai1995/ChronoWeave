@@ -249,7 +249,7 @@ fn resolve_antigravity_hooks_path(global: bool, workspace: Option<&Path>) -> Res
     Ok(root.join(".agents").join("hooks.json"))
 }
 
-fn resolve_cw_exe_command(forward_slashes: bool) -> Result<String, String> {
+pub(crate) fn resolve_cw_exe_command(forward_slashes: bool) -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
     let simplified = dunce::simplified(&exe);
     let raw = simplified.to_string_lossy();

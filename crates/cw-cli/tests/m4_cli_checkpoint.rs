@@ -156,3 +156,56 @@ fn antigravity_plugin_bundle_manifests_are_valid() {
     .unwrap();
     assert!(skill_md.starts_with("---\nname: chronoweave-context\n"));
 }
+
+#[test]
+fn m31_plugin_install_writes_absolute_binary_paths() {
+    let data = TempDir::new().unwrap();
+    let repo = TempDir::new().unwrap();
+    let plugin_dest = TempDir::new().unwrap();
+
+    let out = run_cw(
+        repo.path(),
+        data.path(),
+        &["plugin", "install", "--target", &plugin_dest.path().to_string_lossy()],
+    );
+    assert!(
+        out.status.success(),
+        "cw plugin install failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    for rel in [
+        "plugin.json",
+        "README.md",
+        "hooks.json",
+        "mcp_config.json",
+        "rules/AGENTS.md",
+        "skills/chronoweave-context/SKILL.md",
+    ] {
+        assert!(
+            plugin_dest.path().join(rel).is_file(),
+            "missing installed plugin file `{rel}`"
+        );
+    }
+
+    let hooks_raw = fs::read_to_string(plugin_dest.path().join("hooks.json")).unwrap();
+    let hooks_val: Value = serde_json::from_str(&hooks_raw).unwrap();
+    let ss_cmd = hooks_val["chronoweave"]["SessionStart"][0]["command"]
+        .as_str()
+        .unwrap();
+    assert!(
+        ss_cmd.starts_with('"') && !ss_cmd.starts_with("cw "),
+        "installed hooks.json must pin absolute cw path, got `{ss_cmd}`"
+    );
+    assert!(
+        ss_cmd.contains("hook antigravity SessionStart"),
+        "unexpected SessionStart command `{ss_cmd}`"
+    );
+
+    let mcp_raw = fs::read_to_string(plugin_dest.path().join("mcp_config.json")).unwrap();
+    let mcp_val: Value = serde_json::from_str(&mcp_raw).unwrap();
+    let mcp_cmd = mcp_val["mcpServers"]["chronoweave"]["command"]
+        .as_str()
+        .unwrap();
+    assert!(!mcp_cmd.is_empty());
+}

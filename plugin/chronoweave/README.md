@@ -26,5 +26,5 @@ cw setup --wrap-build
 
 ## Security Note on Windows
 
-The static bundle manifests (`hooks.json` and `mcp_config.json`) reference `cw` and `chronoweave-mcp` on `PATH` for portability. For untrusted repositories on Windows, prefer running `cw hook install --client antigravity` and `cw mcp install --client antigravity` (or editing the plugin files to use absolute binary paths) so workspace-local `cw.cmd` / `cw.bat` files cannot shadow your installed binaries.
+The checked-in template manifests (`hooks.json` and `mcp_config.json`) reference `cw` and `chronoweave-mcp` on `PATH` for portability. For untrusted repositories on Windows, install the plugin via `cw plugin install` (or run `cw hook install --client antigravity` and `cw mcp install --client antigravity`) so installed manifests resolve and pin exact absolute binary paths automatically, preventing workspace-local `cw.cmd` / `cw.bat` files from shadowing your installed binaries.
 
