@@ -432,6 +432,11 @@ fn compiler_snapshot_budget_injection_and_egress_redaction() {
     .unwrap();
 
     assert!(estimate_tokens(&capsule) <= 1200);
+    // `normalize_rel_path` preserves casing on POSIX while lowercasing on Windows; normalize
+    // the synthetic `Cargo.lock` filename here on non-Windows to match the shared snapshot.
+    #[cfg(windows)]
+    let capsule_snap = capsule;
+    #[cfg(not(windows))]
     let capsule_snap = capsule.replace("Cargo.lock", "cargo.lock");
     insta::assert_snapshot!("m1_full_capsule", capsule_snap);
 

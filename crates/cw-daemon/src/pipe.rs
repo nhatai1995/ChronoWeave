@@ -266,6 +266,11 @@ pub async fn serve_pipe(
                     }
                     Err(e) => {
                         warn!(err = %e, "unix socket accept error");
+                        tokio::select! {
+                            biased;
+                            _ = shutdown_rx.changed() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                        }
                     }
                 }
             }

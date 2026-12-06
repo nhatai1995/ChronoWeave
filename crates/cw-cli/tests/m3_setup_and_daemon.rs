@@ -219,6 +219,7 @@ fn setup_powershell_profile_backup_wrappers_and_uninstall() {
             .nth(1)
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or(999.0);
+        // GitHub Actions shared Windows VMs can take up to ~30 ms per profile prompt call; keep strict < 10 ms locally.
         let max_avg_ms = if std::env::var_os("CI").is_some() { 50.0 } else { 10.0 };
         assert!(
             avg_val < max_avg_ms,
@@ -241,6 +242,10 @@ fn setup_powershell_profile_backup_wrappers_and_uninstall() {
 #[test]
 fn daemon_start_status_gc_live_powershell_hook_and_stop() {
     if !daemon_bin_available() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "chronoweave-daemon binary must be present alongside cw on CI"
+        );
         eprintln!("skipping daemon subprocess E2E test because chronoweave-daemon binary is not built next to cw");
         return;
     }

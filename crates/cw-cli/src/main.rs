@@ -241,7 +241,7 @@ enum DaemonAction {
         #[arg(long)]
         cwd: String,
         #[arg(long)]
-        command: String,
+        command: Option<String>,
         #[arg(long)]
         source: Option<String>,
         #[arg(long)]
@@ -468,7 +468,7 @@ fn main() {
                 daemon_ctl::cmd_daemon_emit(
                     &event,
                     &cwd,
-                    &command,
+                    command.as_deref(),
                     source.as_deref(),
                     session.as_deref(),
                     exit_code,

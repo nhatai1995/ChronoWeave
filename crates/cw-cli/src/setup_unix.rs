@@ -354,16 +354,38 @@ __cw_now_ms() {{
     *) echo "$_ms" ;;
   esac
 }}
+__cw_hist_cmd() {{
+  local _raw _parsed
+  _raw=$(LC_ALL=C HISTTIMEFORMAT='' builtin history 1 2>/dev/null || true)
+  _parsed="${{_raw#"${{_raw%%[![:space:]]*}}"}}"
+  while [[ "$_parsed" == [0-9]* ]]; do _parsed="${{_parsed#[0-9]}}"; done
+  _parsed="${{_parsed#\*}}"
+  _parsed="${{_parsed#"${{_parsed%%[![:space:]]*}}"}}"
+  if [ -n "$_parsed" ]; then
+    if [ "$_raw" != "${{__cw_last_hist_raw:-}}" ]; then
+      __cw_last_hist_raw="$_raw"
+      printf '%s' "$_parsed"
+      return 0
+    fi
+    case "$_parsed" in
+      "$BASH_COMMAND"|"$BASH_COMMAND "[!a-zA-Z0-9_]*|"$BASH_COMMAND;"*|"$BASH_COMMAND|"*)
+        printf '%s' "$_parsed"
+        return 0
+        ;;
+    esac
+  fi
+  printf '%s' "$BASH_COMMAND"
+}}
 __cw_preexec() {{
   [ -n "${{__cw_in_prompt:-}}" ] && return 0
   case "$BASH_COMMAND" in
-    __cw_precmd*|*__CW_BIN*|history*) return 0 ;;
+    __cw_precmd*|__cw_prompt_done*|*__CW_BIN*|*CW_EMIT_COMMAND*) return 0 ;;
   esac
   if [ -z "${{__cw_cmd_active:-}}" ]; then
     __cw_cmd_active=1
-    __cw_cmd="$BASH_COMMAND"
+    __cw_cmd="$(__cw_hist_cmd)"
     __cw_started_ms="$(__cw_now_ms)"
-    ("$__CW_BIN" daemon emit --event start --source bash --cwd "$PWD" --command "$__cw_cmd" --session "bash-$$" >/dev/null 2>&1 &)
+    (CW_EMIT_COMMAND="$__cw_cmd" "$__CW_BIN" daemon emit --event start --source bash --cwd "$PWD" --session "bash-$$" >/dev/null 2>&1 &)
   fi
 }}
 __cw_precmd() {{
@@ -373,20 +395,66 @@ __cw_precmd() {{
     local __cw_now
     __cw_now="$(__cw_now_ms)"
     local __cw_dur=$((__cw_now - ${{__cw_started_ms:-__cw_now}}))
-    [ "$__cw_dur" -lt 0 ] && __cw_dur=0
-    ("$__CW_BIN" daemon emit --event end --source bash --cwd "$PWD" --command "$__cw_cmd" --session "bash-$$" --exit-code "$__cw_ec" --duration-ms "$__cw_dur" >/dev/null 2>&1 &)
+    if [ "$__cw_dur" -lt 0 ] 2>/dev/null; then __cw_dur=0; fi
+    (CW_EMIT_COMMAND="$__cw_cmd" "$__CW_BIN" daemon emit --event end --source bash --cwd "$PWD" --session "bash-$$" --exit-code "$__cw_ec" --duration-ms "$__cw_dur" >/dev/null 2>&1 &)
   fi
   __cw_cmd_active=
   __cw_cmd=
+  return $__cw_ec
+}}
+__cw_prompt_done() {{
+  local __cw_ec=$?
   __cw_in_prompt=
   return $__cw_ec
 }}
-case ";${{PROMPT_COMMAND:-}};" in
-  *";__cw_precmd;"*) ;;
-  ";;") PROMPT_COMMAND="__cw_precmd" ;;
-  *) PROMPT_COMMAND="__cw_precmd;${{PROMPT_COMMAND#;}}" ;;
-esac
-trap '__cw_preexec' DEBUG
+if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null || true)" == "declare -a"* ]]; then
+  __cw_new_pc=(__cw_precmd)
+  for __cw_item in "${{PROMPT_COMMAND[@]+"${{PROMPT_COMMAND[@]}}"}}"; do
+    case "$__cw_item" in
+      __cw_precmd|__cw_prompt_done|"") continue ;;
+    esac
+    __cw_new_pc+=("$__cw_item")
+  done
+  __cw_new_pc+=(__cw_prompt_done)
+  PROMPT_COMMAND=("${{__cw_new_pc[@]}}")
+  unset __cw_new_pc __cw_item
+else
+  __cw_pc_clean="${{PROMPT_COMMAND:-}}"
+  __cw_pc_clean="${{__cw_pc_clean//__cw_precmd;/}}"
+  __cw_pc_clean="${{__cw_pc_clean//;__cw_prompt_done/}}"
+  __cw_pc_clean="${{__cw_pc_clean#__cw_precmd}}"
+  __cw_pc_clean="${{__cw_pc_clean%__cw_prompt_done}}"
+  __cw_pc_clean="${{__cw_pc_clean#;}}"
+  __cw_pc_clean="${{__cw_pc_clean%;}}"
+  if [ -n "$__cw_pc_clean" ]; then
+    PROMPT_COMMAND="__cw_precmd;${{__cw_pc_clean}};__cw_prompt_done"
+  else
+    PROMPT_COMMAND="__cw_precmd;__cw_prompt_done"
+  fi
+  unset __cw_pc_clean
+fi
+__cw_chain_debug_trap() {{
+  local _tp
+  _tp=$(trap -p DEBUG 2>/dev/null || true)
+  case "$_tp" in
+    *__cw_preexec*) return 0 ;;
+    "") trap '__cw_preexec' DEBUG; return 0 ;;
+  esac
+  _tp="${{_tp#trap -- }}"
+  _tp="${{_tp% DEBUG}}"
+  if [[ "$_tp" == \'*\' ]]; then
+    _tp="${{_tp#\'}}"
+    _tp="${{_tp%\'}}"
+    _tp="${{_tp//\'\\\'\'/\'}}"
+  fi
+  if [ -n "$_tp" ]; then
+    trap "${{_tp}}"$'\n'"__cw_preexec" DEBUG
+  else
+    trap '__cw_preexec' DEBUG
+  fi
+}}
+__cw_chain_debug_trap
+unset -f __cw_chain_debug_trap
 {PS_MARKER_END}
 "##
             )
@@ -408,7 +476,7 @@ __cw_now_ms() {{
 __cw_preexec() {{
   __cw_cmd="$1"
   __cw_started_ms="$(__cw_now_ms)"
-  ("$__CW_BIN" daemon emit --event start --source zsh --cwd "$PWD" --command "$__cw_cmd" --session "zsh-$$" >/dev/null 2>&1 &!)
+  (CW_EMIT_COMMAND="$__cw_cmd" "$__CW_BIN" daemon emit --event start --source zsh --cwd "$PWD" --session "zsh-$$" >/dev/null 2>&1 &!)
 }}
 __cw_precmd() {{
   local __cw_ec=$?
@@ -417,13 +485,17 @@ __cw_precmd() {{
     __cw_now="$(__cw_now_ms)"
     local __cw_dur=$((__cw_now - ${{__cw_started_ms:-__cw_now}}))
     (( __cw_dur < 0 )) && __cw_dur=0
-    ("$__CW_BIN" daemon emit --event end --source zsh --cwd "$PWD" --command "$__cw_cmd" --session "zsh-$$" --exit-code "$__cw_ec" --duration-ms "$__cw_dur" >/dev/null 2>&1 &!)
+    (CW_EMIT_COMMAND="$__cw_cmd" "$__CW_BIN" daemon emit --event end --source zsh --cwd "$PWD" --session "zsh-$$" --exit-code "$__cw_ec" --duration-ms "$__cw_dur" >/dev/null 2>&1 &!)
   fi
   __cw_cmd=""
   return $__cw_ec
 }}
 add-zsh-hook preexec __cw_preexec 2>/dev/null || true
-add-zsh-hook precmd __cw_precmd 2>/dev/null || true
+if typeset -p precmd_functions >/dev/null 2>&1; then
+  precmd_functions=(__cw_precmd ${{precmd_functions:#__cw_precmd}})
+else
+  add-zsh-hook precmd __cw_precmd 2>/dev/null || true
+fi
 {PS_MARKER_END}
 "##
             )
@@ -436,7 +508,8 @@ set -g __cw_bin {quoted}
 function __cw_preexec --on-event fish_preexec
     set -l __cw_cmd "$argv[1]"
     if test -n "$__cw_cmd"
-        $__cw_bin daemon emit --event start --source fish --cwd "$PWD" --command "$__cw_cmd" --session "fish-$fish_pid" >/dev/null 2>&1 &
+        env CW_EMIT_COMMAND="$__cw_cmd" $__cw_bin daemon emit --event start --source fish --cwd "$PWD" --session "fish-$fish_pid" >/dev/null 2>&1 &
+        disown 2>/dev/null
     end
 end
 function __cw_postexec --on-event fish_postexec
@@ -447,7 +520,8 @@ function __cw_postexec --on-event fish_postexec
         if set -q CMD_DURATION
             set __cw_dur $CMD_DURATION
         end
-        $__cw_bin daemon emit --event end --source fish --cwd "$PWD" --command "$__cw_cmd" --session "fish-$fish_pid" --exit-code "$__cw_ec" --duration-ms "$__cw_dur" >/dev/null 2>&1 &
+        env CW_EMIT_COMMAND="$__cw_cmd" $__cw_bin daemon emit --event end --source fish --cwd "$PWD" --session "fish-$fish_pid" --exit-code "$__cw_ec" --duration-ms "$__cw_dur" >/dev/null 2>&1 &
+        disown 2>/dev/null
     end
     return $__cw_ec
 end
@@ -455,5 +529,170 @@ end
 "##
             )
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_shell_tests {
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    use super::{build_unix_snippet, UnixShell};
+    use tempfile::TempDir;
+
+    fn make_fake_cw_script(dir: &std::path::Path, log_path: &std::path::Path) -> std::path::PathBuf {
+        let bin_dir = dir.join("dir's bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let script = bin_dir.join("cw");
+        let body = format!(
+            "#!/bin/sh\nprintf 'CMD=[%s] ARGS=[%s]\\n' \"${{CW_EMIT_COMMAND:-}}\" \"$*\" >> {}\n",
+            super::posix_single_quote(&log_path.to_string_lossy())
+        );
+        fs::write(&script, body).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    #[test]
+    fn real_bash_hook_handles_prompt_command_pipelines_and_existing_debug_trap() {
+        let tmp = TempDir::new().unwrap();
+        let log_path = tmp.path().join("emit.log");
+        let dbg_path = tmp.path().join("user_dbg.log");
+        let fake_cw = make_fake_cw_script(tmp.path(), &log_path);
+        let snippet = build_unix_snippet(UnixShell::Bash, &fake_cw.to_string_lossy());
+        let rc_path = tmp.path().join("cw_bash.sh");
+        fs::write(&rc_path, snippet).unwrap();
+
+        let script = format!(
+            concat!(
+                "set -o history\n",
+                "_other_hook() {{ true; }}\n",
+                "PROMPT_COMMAND='_other_hook'\n",
+                "trap 'printf \"USER_DBG=%s\\n\" \"$BASH_COMMAND\" >> {dbg}' DEBUG\n",
+                ". {rc}\n",
+                "false\n",
+                "echo a >/dev/null && echo b >/dev/null\n",
+                "true | false\n",
+                "if [ \"${{BASH_VERSINFO[0]:-0}}\" -ge 5 ]; then\n",
+                "  PROMPT_COMMAND=(_other_hook)\n",
+                "  . {rc}\n",
+                "  echo arr_ok >/dev/null\n",
+                "fi\n",
+                "exit\n"
+            ),
+            dbg = super::posix_single_quote(&dbg_path.to_string_lossy()),
+            rc = super::posix_single_quote(&rc_path.to_string_lossy()),
+        );
+
+        let mut child = Command::new("bash")
+            .args(["--noprofile", "--norc", "-i"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn bash");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "bash exited non-zero: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // Wait briefly for detached background emits to flush to emit.log.
+        for _ in 0..20 {
+            let log = fs::read_to_string(&log_path).unwrap_or_default();
+            if log.contains("--exit-code 1") && log.contains("true | false") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        let log = fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(!log.contains("--command"), "command leaked into argv: {log}");
+        assert!(
+            !log.contains("CMD=[_other_hook]"),
+            "C1: PROMPT_COMMAND hook was falsely logged as command: {log}"
+        );
+        assert!(
+            log.contains("CMD=[false]") && log.contains("--exit-code 1"),
+            "expected false with exit-code 1: {log}"
+        );
+        assert!(
+            log.contains("CMD=[echo a >/dev/null && echo b >/dev/null]"),
+            "I1: expected full compound command line: {log}"
+        );
+        assert!(
+            log.contains("CMD=[true | false]"),
+            "I1: expected full pipeline command: {log}"
+        );
+        if log.contains("arr_ok") {
+            assert!(
+                log.contains("CMD=[echo arr_ok >/dev/null]"),
+                "C1 array PROMPT_COMMAND failed: {log}"
+            );
+        }
+
+        let dbg = fs::read_to_string(&dbg_path).unwrap_or_default();
+        assert!(
+            dbg.contains("USER_DBG="),
+            "I2: pre-existing DEBUG trap was overwritten: {dbg}"
+        );
+    }
+
+    #[test]
+    fn real_zsh_hook_captures_command_and_preserves_exit_code() {
+        let has_zsh = Command::new("zsh")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !has_zsh {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let log_path = tmp.path().join("zsh_emit.log");
+        let fake_cw = make_fake_cw_script(tmp.path(), &log_path);
+        let snippet = build_unix_snippet(UnixShell::Zsh, &fake_cw.to_string_lossy());
+        let rc_path = tmp.path().join("cw_zsh.zsh");
+        fs::write(&rc_path, snippet).unwrap();
+
+        let script = format!(
+            "source {rc}\nfalse\nprintf 'ZEC=%s\\n' \"$?\"\ntrue | false\nexit\n",
+            rc = super::posix_single_quote(&rc_path.to_string_lossy())
+        );
+        let mut child = Command::new("zsh")
+            .args(["-f", "-i"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn zsh");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("ZEC=1"), "zsh lost $? across precmd: {stdout}");
+
+        for _ in 0..20 {
+            let log = fs::read_to_string(&log_path).unwrap_or_default();
+            if log.contains("CMD=[true | false]") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let log = fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(!log.contains("--command"), "zsh command leaked into argv: {log}");
+        assert!(log.contains("CMD=[false]") && log.contains("--exit-code 1"), "zsh log: {log}");
+        assert!(log.contains("CMD=[true | false]"), "zsh pipeline missing: {log}");
     }
 }

@@ -75,6 +75,13 @@ async fn main() {
                 let _ = term_tx.send(true);
             }
         });
+        // Ignore SIGHUP so detaching/closing a terminal never terminates the background daemon.
+        tokio::spawn(async move {
+            use tokio::signal::unix::{signal, SignalKind};
+            if let Ok(mut hup) = signal(SignalKind::hangup()) {
+                while hup.recv().await.is_some() {}
+            }
+        });
     }
 
     #[cfg(windows)]

@@ -26,6 +26,8 @@ const ERROR_RESCAN_MAX_RETRIES: u32 = 5;
 const ERROR_RESCAN_SLOW_POLL_MS: u64 = 5 * 60 * 1000;
 const ACTIVE_CMD_TTL_SECS: u64 = 30 * 60;
 pub const MAX_LINUX_WATCH_DIRS: usize = 4096;
+#[cfg(target_os = "linux")]
+const LINUX_TRUNCATED_RESCAN_SECS: u64 = 60;
 
 /// Result of enumerating non-ignored watchable directories under a workspace root.
 #[derive(Debug, Clone)]
@@ -240,6 +242,10 @@ struct WatchedWorkspace {
     watcher: RecommendedWatcher,
     #[cfg(target_os = "linux")]
     watched_dirs: HashSet<PathBuf>,
+    #[cfg(target_os = "linux")]
+    watch_truncated: bool,
+    #[cfg(target_os = "linux")]
+    last_periodic_rescan_at: Instant,
     debouncer: PathDebouncer,
     cwignore: Vec<String>,
     gitignore: Vec<String>,
@@ -362,19 +368,21 @@ impl WatcherManager {
             }
 
             #[cfg(target_os = "linux")]
-            let watched_dirs = {
+            let (watched_dirs, watch_truncated) = {
                 let collected = collect_watchable_dirs(
                     &canon_root,
                     &cwignore,
                     &gitignore,
                     MAX_LINUX_WATCH_DIRS,
                 );
-                if collected.truncated {
+                let mut truncated = collected.truncated;
+                let mut enospc_logged = false;
+                if truncated {
                     warn!(
                         ws = ws_id,
                         root = %canon_root.display(),
                         limit = MAX_LINUX_WATCH_DIRS,
-                        "Linux directory-walk watch count truncated at cap; remaining directories rely on periodic rescan"
+                        "Linux directory-walk watch count truncated at cap; enabling periodic fallback rescans"
                     );
                 }
                 let mut set = HashSet::new();
@@ -384,7 +392,20 @@ impl WatcherManager {
                             set.insert(dir.clone());
                         }
                         Err(e) => {
-                            debug!(ws = ws_id, dir = %dir.display(), err = %e, "failed watching linux directory");
+                            if is_watch_limit_error(&e) {
+                                truncated = true;
+                                if !enospc_logged {
+                                    enospc_logged = true;
+                                    warn!(
+                                        ws = ws_id,
+                                        dir = %dir.display(),
+                                        err = %e,
+                                        "inotify watch limit reached (ENOSPC); increase fs.inotify.max_user_watches or enabling periodic fallback rescans"
+                                    );
+                                }
+                            } else {
+                                debug!(ws = ws_id, dir = %dir.display(), err = %e, "failed watching linux directory");
+                            }
                         }
                     }
                 }
@@ -413,9 +434,10 @@ impl WatcherManager {
                     ws = ws_id,
                     root = %canon_root.display(),
                     dirs = set.len(),
+                    truncated,
                     "attached linux non-recursive directory-walk watcher"
                 );
-                set
+                (set, truncated)
             };
 
             self.workspaces.insert(
@@ -428,6 +450,10 @@ impl WatcherManager {
                     watcher,
                     #[cfg(target_os = "linux")]
                     watched_dirs,
+                    #[cfg(target_os = "linux")]
+                    watch_truncated,
+                    #[cfg(target_os = "linux")]
+                    last_periodic_rescan_at: Instant::now(),
                     debouncer: PathDebouncer::new(Duration::from_millis(DEBOUNCE_MS)),
                     cwignore,
                     gitignore,
@@ -514,6 +540,15 @@ impl WatcherManager {
             if ws.branch_dirty {
                 ws.branch_dirty = false;
                 writer.send_branch_changed(ws.id, ws.root.clone());
+            }
+
+            #[cfg(target_os = "linux")]
+            if ws.watch_truncated
+                && now.saturating_duration_since(ws.last_periodic_rescan_at)
+                    >= Duration::from_secs(LINUX_TRUNCATED_RESCAN_SECS)
+            {
+                ws.last_periodic_rescan_at = now;
+                ws.rescan.on_catch_up();
             }
 
             let cmd_active = ws.rescan.pending_rescan
@@ -631,9 +666,20 @@ impl WatcherManager {
                 continue;
             }
 
+            #[cfg(target_os = "linux")]
+            if matches!(event.kind, notify::EventKind::Remove(_)) {
+                ws.watched_dirs.retain(|d| !d.starts_with(path));
+                let _ = ws.watcher.unwatch(path);
+            }
+
             if path.is_dir() {
                 #[cfg(target_os = "linux")]
-                Self::attach_linux_subdir_watches(ws, path, now);
+                Self::attach_linux_subdir_watches(
+                    ws,
+                    path,
+                    now,
+                    matches!(event.kind, notify::EventKind::Create(_)),
+                );
                 continue;
             }
 
@@ -643,17 +689,25 @@ impl WatcherManager {
     }
 
     #[cfg(target_os = "linux")]
-    fn attach_linux_subdir_watches(ws: &mut WatchedWorkspace, dir: &Path, now: Instant) {
+    fn attach_linux_subdir_watches(
+        ws: &mut WatchedWorkspace,
+        dir: &Path,
+        now: Instant,
+        force_rewatch: bool,
+    ) {
         if fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
             return;
         }
         let remaining = MAX_LINUX_WATCH_DIRS.saturating_sub(ws.watched_dirs.len());
         if remaining == 0 {
+            ws.watch_truncated = true;
+            ws.rescan.on_catch_up();
             return;
         }
         let collected =
             collect_watchable_dirs_from(&ws.root, dir, &ws.cwignore, &ws.gitignore, remaining);
         if collected.truncated {
+            ws.watch_truncated = true;
             ws.rescan.on_catch_up();
         }
         for subdir in collected.dirs {
@@ -667,35 +721,55 @@ impl WatcherManager {
                     continue;
                 }
             }
-            if ws.watched_dirs.contains(&subdir) {
+            if !force_rewatch && ws.watched_dirs.contains(&subdir) {
                 continue;
             }
-            if ws.watcher.watch(&subdir, RecursiveMode::NonRecursive).is_ok() {
-                ws.watched_dirs.insert(subdir.clone());
-                // Close mkdir-then-write race: enqueue immediate non-ignored files inside new subdir.
-                if let Ok(entries) = fs::read_dir(&subdir) {
-                    for entry in entries.flatten() {
-                        let Ok(ft) = entry.file_type() else {
-                            continue;
-                        };
-                        if ft.is_symlink() || !ft.is_file() {
-                            continue;
-                        }
-                        if let Some(file_rel) = strip_prefix_norm(&ws.root, &entry.path()) {
-                            if !file_rel.is_empty()
-                                && !is_ignored_dir_path(&file_rel)
-                                && !is_sensitive_path(&file_rel)
-                                && !is_cwignored(&file_rel, &ws.cwignore)
-                                && !is_gitignored(&file_rel, &ws.gitignore)
-                            {
-                                ws.debouncer.push(PathBuf::from(file_rel), now);
+            match ws.watcher.watch(&subdir, RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    ws.watched_dirs.insert(subdir.clone());
+                    // Close mkdir-then-write race: enqueue immediate non-ignored files inside new subdir.
+                    if let Ok(entries) = fs::read_dir(&subdir) {
+                        for entry in entries.flatten() {
+                            let Ok(ft) = entry.file_type() else {
+                                continue;
+                            };
+                            if ft.is_symlink() || !ft.is_file() {
+                                continue;
+                            }
+                            if let Some(file_rel) = strip_prefix_norm(&ws.root, &entry.path()) {
+                                if !file_rel.is_empty()
+                                    && !is_ignored_dir_path(&file_rel)
+                                    && !is_sensitive_path(&file_rel)
+                                    && !is_cwignored(&file_rel, &ws.cwignore)
+                                    && !is_gitignored(&file_rel, &ws.gitignore)
+                                {
+                                    ws.debouncer.push(PathBuf::from(file_rel), now);
+                                }
                             }
                         }
                     }
                 }
+                Err(e) if is_watch_limit_error(&e) => {
+                    ws.watch_truncated = true;
+                    ws.rescan.on_catch_up();
+                    warn!(
+                        ws = ws.id,
+                        dir = %subdir.display(),
+                        err = %e,
+                        "inotify watch limit reached (ENOSPC); increase fs.inotify.max_user_watches"
+                    );
+                    break;
+                }
+                Err(_) => {}
             }
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn is_watch_limit_error(err: &notify::Error) -> bool {
+    matches!(err.kind, notify::ErrorKind::MaxFilesWatch)
+        || matches!(&err.kind, notify::ErrorKind::Io(io_err) if io_err.raw_os_error() == Some(28))
 }
 
 fn current_epoch_ms() -> i64 {

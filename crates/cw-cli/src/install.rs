@@ -465,30 +465,51 @@ fn strip_cursor_chronoweave_hooks(hooks_obj: &mut Map<String, Value>) {
 }
 
 pub(crate) fn write_atomic_with_backup(target: &Path, bytes: &[u8]) -> Result<(), String> {
-    if target.exists() {
-        if let Ok(existing) = fs::read(target) {
+    let resolved_cow: std::borrow::Cow<'_, Path> = match fs::symlink_metadata(target) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let real = fs::canonicalize(target).map_err(|e| {
+                format!(
+                    "refusing to overwrite unresolved symlink {}: {e}",
+                    target.display()
+                )
+            })?;
+            std::borrow::Cow::Owned(real)
+        }
+        _ => std::borrow::Cow::Borrowed(target),
+    };
+    let write_target = resolved_cow.as_ref();
+
+    if write_target.exists() {
+        if let Ok(existing) = fs::read(write_target) {
             if existing == bytes {
                 return Ok(());
             }
         }
     }
 
-    let parent = target
+    let parent = write_target
         .parent()
-        .ok_or_else(|| format!("invalid target path: {}", target.display()))?;
+        .ok_or_else(|| format!("invalid target path: {}", write_target.display()))?;
     fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
 
-    if target.exists() {
+    #[cfg(unix)]
+    let orig_perms = fs::metadata(write_target).ok().map(|m| m.permissions());
+
+    if write_target.exists() {
         let bak_name = format!(
             "{}.bak",
-            target
+            write_target
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("settings.json")
         );
         let bak_path = parent.join(bak_name);
         if !bak_path.exists() {
-            fs::copy(target, &bak_path).map_err(|e| format!("backup failed: {e}"))?;
+            fs::copy(write_target, &bak_path).map_err(|e| format!("backup failed: {e}"))?;
+            #[cfg(unix)]
+            if let Some(ref perms) = orig_perms {
+                let _ = fs::set_permissions(&bak_path, perms.clone());
+            }
         }
     }
 
@@ -519,7 +540,12 @@ pub(crate) fn write_atomic_with_backup(target: &Path, bytes: &[u8]) -> Result<()
         }
     };
 
-    fs::rename(&tmp_path, target).map_err(|e| {
+    #[cfg(unix)]
+    if let Some(perms) = orig_perms {
+        let _ = fs::set_permissions(&tmp_path, perms);
+    }
+
+    fs::rename(&tmp_path, write_target).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         format!("atomic rename failed: {e}")
     })

@@ -10,6 +10,7 @@ use cw_core::graph::{
     workspace_stats, NewCommandRun,
 };
 use cw_core::ipc::DaemonRequest;
+use cw_core::redactor::SecretRedactor;
 use rusqlite::params;
 use serde_json::Value;
 
@@ -42,7 +43,6 @@ pub fn run_hook(event: &str, overrides: &CliOverrides) {
 
 fn default_fail_open_json(event: &str) -> &'static str {
     match event {
-        "beforeShellExecution" => r#"{"permission":"allow"}"#,
         "beforeSubmitPrompt" => r#"{"continue":true}"#,
         _ => "{}",
     }
@@ -319,6 +319,7 @@ fn handle_auto_handoff(
     let prompt_goal = payload
         .get("prompt")
         .and_then(|v| v.as_str())
+        .map(|s| SecretRedactor::global().redact(s).text)
         .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(180).collect::<String>());

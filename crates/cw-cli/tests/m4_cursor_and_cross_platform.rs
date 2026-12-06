@@ -194,7 +194,7 @@ fn cursor_hook_e2e_file_edit_shell_failure_stop_and_fail_open() {
         serde_json::from_slice(&prompt_out.stdout).expect("valid beforeSubmitPrompt JSON");
     assert_eq!(prompt_json.get("continue").and_then(|v| v.as_bool()), Some(true));
 
-    // beforeShellExecution -> {"permission":"allow"}
+    // beforeShellExecution -> {} (fail-open without forcing allow over Cursor approval UI)
     let pre_shell_out = run_cw_with_stdin(
         repo.path(),
         data.path(),
@@ -209,10 +209,7 @@ fn cursor_hook_e2e_file_edit_shell_failure_stop_and_fail_open() {
     assert!(pre_shell_out.status.success());
     let pre_shell_json: Value =
         serde_json::from_slice(&pre_shell_out.stdout).expect("valid beforeShellExecution JSON");
-    assert_eq!(
-        pre_shell_json.get("permission").and_then(|v| v.as_str()),
-        Some("allow")
-    );
+    assert_eq!(pre_shell_json, serde_json::json!({}));
 
     // afterFileEdit on src/lib.rs and sensitive .env.local
     fs::write(repo.path().join("src/lib.rs"), "pub fn init() -> i32 { 42 }\n").unwrap();
@@ -252,7 +249,11 @@ fn cursor_hook_e2e_file_edit_shell_failure_stop_and_fail_open() {
     );
     assert!(post_shell_out.status.success());
 
-    // stop -> writes auto handoff
+    // stop -> writes auto handoff (verify long prompt secret past 180 chars is redacted before truncation)
+    let long_prompt = format!(
+        "{} ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8",
+        "x".repeat(190)
+    );
     let stop_out = run_cw_with_stdin(
         repo.path(),
         data.path(),
@@ -260,6 +261,7 @@ fn cursor_hook_e2e_file_edit_shell_failure_stop_and_fail_open() {
         &serde_json::json!({
             "conversation_id": "cur-sess-1",
             "workspace_roots": [&root_str],
+            "prompt": long_prompt,
             "status": "completed"
         })
         .to_string(),
@@ -296,16 +298,20 @@ fn cursor_hook_e2e_file_edit_shell_failure_stop_and_fail_open() {
     assert_eq!(cmd_status, "failed");
     assert_eq!(cmd_code, 1);
 
-    let handoff_cnt: i64 = conn
+    let (handoff_cnt, last_goal): (i64, String) = conn
         .query_row(
-            "SELECT COUNT(*) FROM handoffs WHERE authored_by = 'auto'",
+            "SELECT COUNT(*), MAX(goal) FROM handoffs WHERE authored_by = 'auto'",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
     assert_eq!(handoff_cnt, 1, "expected cursor stop auto handoff");
+    assert!(
+        !last_goal.contains("ghp_A1b2"),
+        "I6: long prompt must be redacted BEFORE 180-char truncation: {last_goal}"
+    );
 
-    // Malformed stdin fail-open check: must exit 0 and emit valid JSON decision.
+    // Malformed stdin fail-open check: must exit 0 and emit valid JSON {}.
     let bad_out = run_cw_with_stdin(
         repo.path(),
         data.path(),
@@ -314,10 +320,7 @@ fn cursor_hook_e2e_file_edit_shell_failure_stop_and_fail_open() {
     );
     assert!(bad_out.status.success(), "cursor hook must fail-open with exit 0");
     let bad_json: Value = serde_json::from_slice(&bad_out.stdout).unwrap();
-    assert_eq!(
-        bad_json.get("permission").and_then(|v| v.as_str()),
-        Some("allow")
-    );
+    assert_eq!(bad_json, serde_json::json!({}));
 }
 
 #[test]
@@ -378,6 +381,11 @@ fn unix_shell_setup_bash_zsh_fish_idempotent_and_uninstall() {
         assert!(written.contains("# user "));
         assert!(written.contains("# >>> ChronoWeave Hook >>>"));
         assert!(written.contains(&format!("--source {shell}")));
+        assert!(written.contains("CW_EMIT_COMMAND="), "{shell} missing env-var emit");
+        assert!(!written.contains("--command "), "{shell} leaked command onto argv");
+        if shell == "bash" {
+            assert!(written.contains("__cw_prompt_done"), "bash missing __cw_prompt_done");
+        }
         assert!(written.contains(status_capture), "{shell} missing `{status_capture}`");
         assert!(written.contains(status_return), "{shell} missing `{status_return}`");
 
@@ -420,6 +428,10 @@ fn unix_shell_setup_bash_zsh_fish_idempotent_and_uninstall() {
 #[test]
 fn daemon_emit_records_unix_shell_source_end_to_end() {
     if !daemon_bin_available() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "chronoweave-daemon binary must be present alongside cw on CI"
+        );
         eprintln!("skipping daemon emit E2E test because chronoweave-daemon binary is not built next to cw");
         return;
     }
@@ -457,10 +469,11 @@ fn daemon_emit_records_unix_shell_source_end_to_end() {
     );
     assert!(emit_start.status.success());
 
-    let emit_end = run_cw(
-        repo.path(),
-        data.path(),
-        &[
+    let emit_end = Command::new(cw_bin())
+        .current_dir(repo.path())
+        .env("CW_DATA_DIR", data.path())
+        .env("CW_EMIT_COMMAND", "cargo test --workspace")
+        .args([
             "daemon",
             "emit",
             "--event",
@@ -469,16 +482,15 @@ fn daemon_emit_records_unix_shell_source_end_to_end() {
             "zsh",
             "--cwd",
             &cwd_str,
-            "--command",
-            "cargo test --workspace",
             "--session",
             "zsh-999",
             "--exit-code",
             "2",
             "--duration-ms",
             "123",
-        ],
-    );
+        ])
+        .output()
+        .unwrap();
     assert!(emit_end.status.success());
 
     let db_path = data.path().join("graph.db");
@@ -497,8 +509,51 @@ fn daemon_emit_records_unix_shell_source_end_to_end() {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(matched, "expected `cw daemon emit` to persist zsh source with exit_code=2");
+    assert!(matched, "expected `cw daemon emit` via CW_EMIT_COMMAND to persist zsh source with exit_code=2");
 
     let stop = run_cw(repo.path(), data.path(), &["daemon", "stop"]);
     assert!(stop.status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_setup_preserves_symlink_and_permissions_0600() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let data = TempDir::new().unwrap();
+    let repo = TempDir::new().unwrap();
+    init_temp_git_repo(repo.path());
+
+    let dotfiles = TempDir::new().unwrap();
+    let real_rc = dotfiles.path().join("zshrc");
+    fs::write(&real_rc, "# stow managed zshrc\nexport FOO=bar\n").unwrap();
+    fs::set_permissions(&real_rc, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let home = TempDir::new().unwrap();
+    let link_rc = home.path().join(".zshrc");
+    symlink(&real_rc, &link_rc).unwrap();
+    let link_str = link_rc.to_string_lossy().into_owned();
+
+    let out = run_cw(
+        repo.path(),
+        data.path(),
+        &[
+            "setup",
+            "--shell",
+            "zsh",
+            "--no-start-daemon",
+            "--profile",
+            &link_str,
+        ],
+    );
+    assert!(out.status.success(), "setup failed: {}", String::from_utf8_lossy(&out.stderr));
+
+    // Symlink must stay a symlink and target must retain mode 0600.
+    let link_meta = fs::symlink_metadata(&link_rc).unwrap();
+    assert!(link_meta.file_type().is_symlink(), "I5: .zshrc symlink was replaced with regular file");
+    let real_mode = fs::metadata(&real_rc).unwrap().permissions().mode() & 0o777;
+    assert_eq!(real_mode, 0o600, "I5: rc file mode changed from 0600 to {real_mode:o}");
+    let updated = fs::read_to_string(&real_rc).unwrap();
+    assert!(updated.contains("export FOO=bar"));
+    assert!(updated.contains("# >>> ChronoWeave Hook >>>"));
 }

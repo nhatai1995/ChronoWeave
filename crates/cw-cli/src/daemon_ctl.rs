@@ -454,12 +454,15 @@ pub fn spawn_daemon_hidden(dir: &Path) -> Result<DaemonResponse, String> {
 
     #[cfg(not(windows))]
     let mut child = {
+        use std::os::unix::process::CommandExt;
+
         let mut cmd = Command::new(&bin);
         cmd.arg("--data-dir")
             .arg(dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::null())
+            .process_group(0);
         cmd.spawn()
             .map_err(|e| format!("failed launching {}: {e}", bin.display()))?
     };
@@ -930,18 +933,24 @@ pub fn cmd_daemon_gc(overrides: &CliOverrides) -> Result<(), String> {
 }
 
 /// Fail-open single-shot event emitter used by lightweight shell hooks (`bash`, `zsh`, `fish`).
+/// Reads the command from `CW_EMIT_COMMAND` env var first (to avoid leaking secrets via `/proc/*/cmdline`),
+/// falling back to `--command` if provided.
 pub fn cmd_daemon_emit(
     event: &str,
     cwd: &str,
-    command: &str,
+    command: Option<&str>,
     source: Option<&str>,
     session: Option<&str>,
     exit_code: Option<i32>,
     duration_ms: Option<i64>,
 ) {
-    if command.trim().is_empty() {
+    let resolved_cmd = std::env::var("CW_EMIT_COMMAND")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| command.filter(|s| !s.trim().is_empty()).map(str::to_string));
+    let Some(cmd_str) = resolved_cmd else {
         return;
-    }
+    };
     let Ok(dir) = data_dir() else {
         return;
     };
@@ -953,13 +962,13 @@ pub fn cmd_daemon_emit(
     let req = match event.trim().to_ascii_lowercase().as_str() {
         "start" | "shell_cmd_start" => DaemonRequest::ShellCmdStart {
             cwd: cwd.to_string(),
-            command: command.to_string(),
+            command: cmd_str,
             shell_session_id: session.map(str::to_string),
             started_at: Some(now_ms),
         },
         _ => DaemonRequest::ShellCmdEnd {
             cwd: cwd.to_string(),
-            command: command.to_string(),
+            command: cmd_str,
             source: source.map(str::to_string),
             shell_session_id: session.map(str::to_string),
             exit_code,

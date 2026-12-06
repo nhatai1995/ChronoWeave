@@ -13,18 +13,27 @@ pub struct SingletonLock {
     _file: File,
 }
 
-/// Ensures `dir` exists and restricts its permissions to `0700` (owner-only).
+/// Ensures `dir` exists and restricts its permissions to `0700` (owner-only),
+/// avoiding modifying permissions on an existing `$HOME` directory.
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(dir) {
-        if meta.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("refusing symlink directory {}", dir.display()),
-            ));
+    let existed = match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing symlink directory {}", dir.display()),
+                ));
+            }
+            true
         }
-    }
+        Err(_) => false,
+    };
     fs::create_dir_all(dir)?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+    let is_home_root = std::env::var_os("HOME").is_some_and(|h| Path::new(&h) == dir);
+    if !existed || !is_home_root {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 /// Probes the Unix domain socket with `DaemonRequest::Ping` using short timeouts.
