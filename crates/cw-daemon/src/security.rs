@@ -1,11 +1,14 @@
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
-use std::io;
-use std::os::windows::fs::OpenOptionsExt;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr;
+use std::thread;
+use std::time::{Duration, Instant};
 
+use cw_core::ipc::{DaemonRequest, DaemonResponse};
 use windows_sys::Win32::Foundation::{
     CloseHandle, LocalFree, ERROR_INSUFFICIENT_BUFFER, HANDLE, HLOCAL,
 };
@@ -19,8 +22,11 @@ use windows_sys::Win32::Security::{
     DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
     SECURITY_ATTRIBUTES, TOKEN_APPCONTAINER_INFORMATION, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
 };
-use windows_sys::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
-use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, SECURITY_IDENTIFICATION,
+    SECURITY_SQOS_PRESENT,
+};
+use windows_sys::Win32::System::Pipes::{GetNamedPipeServerProcessId, WaitNamedPipeW};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -296,38 +302,108 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 /// from any thread and automatically on process crash.
 pub struct SingletonLock(#[allow(dead_code)] File);
 
-/// Acquires an exclusive lockfile at `<data_dir>/daemon.lock`, returning `AlreadyExists` when held
-/// by another running daemon instance (even across tasks on the same thread) or `PermissionDenied`
-/// on ACL denial.
-pub fn acquire_singleton_lock(data_dir: &Path) -> io::Result<SingletonLock> {
+/// Acquires an exclusive lockfile at `<data_dir>/daemon.lock`, retrying transient AV/indexer
+/// sharing violations (code 32) and verifying an active daemon responds on `pipe_path` before
+/// returning `AlreadyExists` (`F5`). Rejects reparse points on the lockfile path.
+pub fn acquire_singleton_lock(data_dir: &Path, pipe_path: &str) -> io::Result<SingletonLock> {
     std::fs::create_dir_all(data_dir)?;
     let lock_path = data_dir.join("daemon.lock");
-    match OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .share_mode(0)
-        .open(&lock_path)
-    {
-        Ok(file) => Ok(SingletonLock(file)),
-        Err(e) if e.raw_os_error() == Some(32) => Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!(
-                "chronoweave-daemon singleton lock already held at {}",
-                lock_path.display()
-            ),
-        )),
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(5) => {
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "chronoweave-daemon singleton lock access denied at {}: {e}",
-                    lock_path.display()
-                ),
-            ))
+
+    const MAX_ATTEMPTS: usize = 6; // initial attempt + 5 retries x 50 ms
+    let mut attempt = 0usize;
+    loop {
+        match OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&lock_path)
+        {
+            Ok(file) => {
+                let attrs = file.metadata()?.file_attributes();
+                if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing reparse point as chronoweave-daemon singleton lock at {}",
+                            lock_path.display()
+                        ),
+                    ));
+                }
+                return Ok(SingletonLock(file));
+            }
+            Err(e) if e.raw_os_error() == Some(32) => {
+                attempt += 1;
+                if attempt < MAX_ATTEMPTS {
+                    thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                return match probe_daemon_pipe_ping(pipe_path) {
+                    Ok(true) => Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!(
+                            "chronoweave-daemon singleton lock already held at {} and daemon responded on {pipe_path}",
+                            lock_path.display()
+                        ),
+                    )),
+                    Err(pe)
+                        if pe.kind() == io::ErrorKind::PermissionDenied
+                            || pe.raw_os_error() == Some(5) =>
+                    {
+                        Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("daemon pipe access denied at {pipe_path}: {pe}"),
+                        ))
+                    }
+                    Ok(false) => Err(io::Error::other(format!(
+                        "daemon.lock at {} is held by another process (sharing violation), and pipe {pipe_path} did not return ok pong",
+                        lock_path.display()
+                    ))),
+                    Err(pe) => Err(io::Error::other(format!(
+                        "daemon.lock at {} is held by another process (sharing violation), but no chronoweave-daemon responded at {pipe_path}: {pe}",
+                        lock_path.display()
+                    ))),
+                };
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(5) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "chronoweave-daemon singleton lock access denied at {}: {e}",
+                        lock_path.display()
+                    ),
+                ));
+            }
+            Err(e) => return Err(e),
         }
-        Err(e) => Err(e),
+    }
+}
+
+fn open_pipe_client_with_wait(pipe_path: &str, max_wait_ms: u32) -> io::Result<File> {
+    let wide_pipe = to_wide_null(pipe_path);
+    let deadline = Instant::now() + Duration::from_millis(u64::from(max_wait_ms));
+    loop {
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+            .open(pipe_path)
+        {
+            Ok(file) => return Ok(file),
+            Err(e) if e.raw_os_error() == Some(231) => {
+                // ERROR_PIPE_BUSY: wait briefly for a free server pipe instance.
+                if Instant::now() >= deadline {
+                    return Err(e);
+                }
+                let _ = unsafe { WaitNamedPipeW(wide_pipe.as_ptr(), 100) };
+                if Instant::now() >= deadline {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -335,14 +411,56 @@ pub fn acquire_singleton_lock(data_dir: &Path) -> io::Result<SingletonLock> {
 /// its server process runs under the current user SID (distinguishing same-user running daemon
 /// from cross-principal pipe squatting under `ERROR_ACCESS_DENIED`).
 pub fn is_pipe_owned_by_current_user(pipe_path: &str) -> io::Result<bool> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
-        .open(pipe_path)?;
+    let file = open_pipe_client_with_wait(pipe_path, 300)?;
+    verify_pipe_handle_same_user(file.as_raw_handle() as _)
+}
 
+/// Pings an existing daemon named pipe after confirming its server runs under the current user SID.
+pub fn probe_daemon_pipe_ping(pipe_path: &str) -> io::Result<bool> {
+    let mut attempts = 0usize;
+    let mut file = loop {
+        match open_pipe_client_with_wait(pipe_path, 300) {
+            Ok(f) => break f,
+            Err(e)
+                if (e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(2))
+                    && attempts < 2 =>
+            {
+                attempts += 1;
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => return Err(e),
+        }
+    };
+
+    if !verify_pipe_handle_same_user(file.as_raw_handle() as _)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("named pipe {pipe_path} is owned by another user"),
+        ));
+    }
+
+    let mut payload = serde_json::to_string(&DaemonRequest::Ping)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    payload.push('\n');
+    file.write_all(payload.as_bytes())?;
+    file.flush()?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line)?;
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "daemon pipe closed without ping reply",
+        ));
+    }
+    let resp: DaemonResponse = serde_json::from_str(line.trim())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(resp.ok)
+}
+
+fn verify_pipe_handle_same_user(pipe_handle: HANDLE) -> io::Result<bool> {
     let mut server_pid = 0u32;
-    let ok_pid = unsafe { GetNamedPipeServerProcessId(file.as_raw_handle() as _, &mut server_pid) };
+    let ok_pid = unsafe { GetNamedPipeServerProcessId(pipe_handle, &mut server_pid) };
     if ok_pid == 0 || server_pid == 0 {
         return Err(io::Error::last_os_error());
     }

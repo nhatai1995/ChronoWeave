@@ -405,9 +405,9 @@ async fn r1_r3_r7_stop_during_reconcile_singleton_and_second_daemon_exit() {
         register_workspace(&mut conn, &norm, Some("main"), 1_780_000_000_000).unwrap();
     }
 
-    // Create 250 offline files before daemon boot so startup reconcile runs across multiple slices.
+    // Create 500 offline files before daemon boot so startup reconcile runs across multiple slices.
     fs::create_dir_all(repo.path().join("src/off")).unwrap();
-    for i in 0..250 {
+    for i in 0..500 {
         fs::write(
             repo.path().join(format!("src/off/f_{i:03}.rs")),
             format!("pub fn off_{i}() -> i32 {{ {i} }}\n"),
@@ -456,7 +456,7 @@ async fn r1_r3_r7_stop_during_reconcile_singleton_and_second_daemon_exit() {
         stop_start.elapsed()
     );
 
-    // Immediately start daemon 2, allow reconcile to finish all 250 files, and confirm zero dupes.
+    // Immediately start daemon 2, allow reconcile to finish all 500 files, and confirm zero dupes.
     let (tx2, rx2) = watch::channel(false);
     let d_handle2 = tokio::spawn(run_daemon_with_shutdown(
         data.path().to_path_buf(),
@@ -466,7 +466,7 @@ async fn r1_r3_r7_stop_during_reconcile_singleton_and_second_daemon_exit() {
     ));
 
     let mut all_done = false;
-    for _ in 0..80 {
+    for _ in 0..120 {
         let conn = open_db(&db_path).unwrap();
         let cnt: i64 = conn
             .query_row(
@@ -475,7 +475,7 @@ async fn r1_r3_r7_stop_during_reconcile_singleton_and_second_daemon_exit() {
                 |r| r.get(0),
             )
             .unwrap();
-        if cnt >= 250 {
+        if cnt >= 500 {
             all_done = true;
             break;
         }
@@ -492,8 +492,8 @@ async fn r1_r3_r7_stop_during_reconcile_singleton_and_second_daemon_exit() {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(total, 250);
-        assert_eq!(distinct, 250);
+        assert_eq!(total, 500);
+        assert_eq!(distinct, 500);
     }
 
     let stop2 = send_pipe(data.path(), &DaemonRequest::Stop).unwrap();
@@ -503,4 +503,164 @@ async fn r1_r3_r7_stop_during_reconcile_singleton_and_second_daemon_exit() {
         .expect("daemon 2 stop timed out")
         .expect("daemon 2 panicked");
     assert!(join2.is_ok());
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m31_bind_pipe_listener_double_bind_probes_same_user() {
+    let data = TempDir::new().unwrap();
+    let endpoint = pipe_full_path(data.path());
+
+    let _first = cw_daemon::pipe::bind_pipe_listener(&endpoint).unwrap();
+    let second_err = cw_daemon::pipe::bind_pipe_listener(&endpoint)
+        .err()
+        .expect("second bind_pipe_listener must fail");
+    assert_eq!(
+        second_err.kind(),
+        std::io::ErrorKind::AlreadyExists,
+        "expected same-user pipe probe to classify double bind as AlreadyExists, got: {second_err:?}"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m31_f5_lock_sharing_violation_without_daemon_is_not_already_exists() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let data = TempDir::new().unwrap();
+    let lock_path = data.path().join("daemon.lock");
+    let _av_holder = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&lock_path)
+        .unwrap();
+
+    let (tx, rx) = watch::channel(false);
+    let err = run_daemon_with_shutdown(data.path().to_path_buf(), CwConfig::default(), tx, rx)
+        .await
+        .unwrap_err();
+    assert_ne!(
+        err.kind(),
+        std::io::ErrorKind::AlreadyExists,
+        "F5: sharing violation without live daemon must NOT be reported as AlreadyExists: {err:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m31_f3_rescan_after_active_reconcile_and_f4_r6_locked_file_backoff() {
+    use cw_daemon::watcher::next_error_backoff_delay_ms;
+
+    // F4 unit backoff schedule check: 3s, 6s, 12s, 24s, 48s, then capped out (None).
+    assert_eq!(
+        (0..=5).map(next_error_backoff_delay_ms).collect::<Vec<_>>(),
+        vec![Some(3000), Some(6000), Some(12000), Some(24000), Some(48000), None]
+    );
+
+    let data = TempDir::new().unwrap();
+    let repo = TempDir::new().unwrap();
+    init_temp_git_repo(repo.path());
+
+    let db_path = data.path().join("graph.db");
+    {
+        let mut conn = open_db(&db_path).unwrap();
+        init_db(&mut conn).unwrap();
+        let norm = normalize_path(repo.path()).unwrap();
+        register_workspace(&mut conn, &norm, Some("main"), 1_780_000_000_000).unwrap();
+    }
+
+    // Create 180 offline files + 1 good peer file + 1 exclusively locked file (`share_mode(0)` on Windows).
+    fs::create_dir_all(repo.path().join("src/many")).unwrap();
+    for i in 0..180 {
+        fs::write(
+            repo.path().join(format!("src/many/f_{i:03}.rs")),
+            format!("pub fn m_{i}() -> i32 {{ {i} }}\n"),
+        )
+        .unwrap();
+    }
+    fs::write(repo.path().join("src/ok_peer.rs"), "pub fn peer() -> i32 { 1 }\n").unwrap();
+
+    #[cfg(windows)]
+    let _locked_guard = {
+        use std::os::windows::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(repo.path().join("src/locked.rs"))
+            .unwrap()
+    };
+
+    let (tx, rx) = watch::channel(false);
+    let d_handle = tokio::spawn(run_daemon_with_shutdown(
+        data.path().to_path_buf(),
+        CwConfig::default(),
+        tx,
+        rx,
+    ));
+
+    let mut ready = false;
+    for _ in 0..40 {
+        if send_pipe(data.path(), &DaemonRequest::Ping).is_ok_and(|r| r.ok) {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(ready, "daemon failed to start");
+
+    // F3: Add a new file mid-reconcile and send Reconcile while initial reconcile is active/queued.
+    let ws_str = repo.path().to_string_lossy().into_owned();
+    fs::write(
+        repo.path().join("src/added_mid_reconcile.rs"),
+        "pub fn mid() -> i32 { 42 }\n",
+    )
+    .unwrap();
+    let rec_resp = send_pipe(
+        data.path(),
+        &DaemonRequest::Reconcile { workspace: ws_str },
+    )
+    .unwrap();
+    assert!(rec_resp.ok);
+
+    // Wait for both ok_peer.rs (R6) and added_mid_reconcile.rs (F3) to be captured.
+    let mut captured_both = false;
+    for _ in 0..100 {
+        let conn = open_db(&db_path).unwrap();
+        let peer_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM file_revisions WHERE rel_path = 'src/ok_peer.rs'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mid_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM file_revisions WHERE rel_path = 'src/added_mid_reconcile.rs'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if peer_cnt > 0 && mid_cnt > 0 {
+            captured_both = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        captured_both,
+        "R6/F3 failed to capture ok_peer.rs and added_mid_reconcile.rs despite locked file / active reconcile"
+    );
+
+    let stop = send_pipe(data.path(), &DaemonRequest::Stop).unwrap();
+    assert!(stop.ok);
+    let join = tokio::time::timeout(Duration::from_secs(3), d_handle)
+        .await
+        .expect("daemon stop timed out")
+        .expect("daemon panicked");
+    assert!(join.is_ok());
 }

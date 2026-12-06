@@ -13,11 +13,23 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use tracing::{debug, info, warn};
 
 use crate::debounce::PathDebouncer;
-use crate::writer::WriterHandle;
+use crate::writer::{RescanReason, WriterHandle};
 
 const DEBOUNCE_MS: u64 = 250;
 const RESCAN_COOLDOWN_MS: u64 = 1500;
+const ERROR_RESCAN_BASE_MS: u64 = 3000;
+const ERROR_RESCAN_MAX_MS: u64 = 60_000;
+const ERROR_RESCAN_MAX_RETRIES: u32 = 5;
 const ACTIVE_CMD_TTL_SECS: u64 = 30 * 60;
+
+/// Computes exponential backoff delay (`3s, 6s, 12s, 24s, 48s`) for error-driven rescans,
+/// returning `None` once `ERROR_RESCAN_MAX_RETRIES` is exhausted (`F4`).
+pub fn next_error_backoff_delay_ms(attempt_index: u32) -> Option<u64> {
+    if attempt_index >= ERROR_RESCAN_MAX_RETRIES {
+        return None;
+    }
+    Some((ERROR_RESCAN_BASE_MS.saturating_mul(1u64 << attempt_index.min(4))).min(ERROR_RESCAN_MAX_MS))
+}
 
 #[derive(Debug)]
 struct RawNotifyMsg {
@@ -35,6 +47,9 @@ struct WatchedWorkspace {
     cwignore: Vec<String>,
     gitignore: Vec<String>,
     pending_rescan: bool,
+    error_retry_count: u32,
+    error_backoff_logged: bool,
+    next_rescan_at: Option<Instant>,
     branch_dirty: bool,
     last_reconcile_at: Option<Instant>,
 }
@@ -161,6 +176,9 @@ impl WatcherManager {
                     cwignore,
                     gitignore,
                     pending_rescan: true,
+                    error_retry_count: 0,
+                    error_backoff_logged: false,
+                    next_rescan_at: None,
                     branch_dirty: false,
                     last_reconcile_at: None,
                 },
@@ -177,13 +195,59 @@ impl WatcherManager {
     pub fn tick(&mut self, writer: &WriterHandle) {
         self.drain_raw_events(writer);
 
-        for ws_id in writer.take_rescan_requests() {
+        let now = Instant::now();
+        for ws_id in writer.take_clean_reconciles() {
             if let Some(ws) = self.workspaces.get_mut(&ws_id) {
-                ws.pending_rescan = true;
+                ws.error_retry_count = 0;
+                ws.error_backoff_logged = false;
             }
         }
 
-        let now = Instant::now();
+        for (ws_id, reason) in writer.take_rescan_requests() {
+            if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+                match reason {
+                    RescanReason::CatchUp => {
+                        ws.pending_rescan = true;
+                        ws.error_retry_count = 0;
+                        ws.error_backoff_logged = false;
+                        ws.next_rescan_at = None;
+                    }
+                    RescanReason::ErrorRetry => {
+                        if let Some(delay_ms) = next_error_backoff_delay_ms(ws.error_retry_count) {
+                            ws.error_retry_count += 1;
+                            ws.pending_rescan = true;
+                            let target = now + Duration::from_millis(delay_ms);
+                            ws.next_rescan_at =
+                                Some(ws.next_rescan_at.map_or(target, |prev| prev.max(target)));
+                            if !ws.error_backoff_logged {
+                                warn!(
+                                    ws = ws.id,
+                                    retry = ws.error_retry_count,
+                                    delay_ms,
+                                    "file capture error; backing off automatic rescan"
+                                );
+                                ws.error_backoff_logged = true;
+                            } else {
+                                debug!(
+                                    ws = ws.id,
+                                    retry = ws.error_retry_count,
+                                    delay_ms,
+                                    "scheduling backed-off error rescan"
+                                );
+                            }
+                        } else if !ws.error_backoff_logged {
+                            warn!(
+                                ws = ws.id,
+                                max_retries = ERROR_RESCAN_MAX_RETRIES,
+                                "paused automatic error rescans after repeated file lock/permission errors"
+                            );
+                            ws.error_backoff_logged = true;
+                        }
+                    }
+                }
+            }
+        }
+
         let now_ms = current_epoch_ms();
         self.active_commands
             .retain(|_, (_, started)| now.saturating_duration_since(*started).as_secs() < ACTIVE_CMD_TTL_SECS);
@@ -197,6 +261,9 @@ impl WatcherManager {
                     now_ms,
                 ) {
                     ws.pending_rescan = true;
+                    ws.next_rescan_at = None;
+                    ws.error_retry_count = 0;
+                    ws.error_backoff_logged = false;
                 }
             }
 
@@ -210,13 +277,18 @@ impl WatcherManager {
                     .active_commands
                     .values()
                     .any(|(cwd, _)| path_starts_with_norm(cwd, &ws.norm_root));
-                let cooled_down = ws
-                    .last_reconcile_at
-                    .map(|prev| now.saturating_duration_since(prev) >= Duration::from_millis(RESCAN_COOLDOWN_MS))
-                    .unwrap_or(true);
+                let ready_time = ws.next_rescan_at.map(|t| now >= t).unwrap_or_else(|| {
+                    ws.last_reconcile_at
+                        .map(|prev| {
+                            now.saturating_duration_since(prev)
+                                >= Duration::from_millis(RESCAN_COOLDOWN_MS)
+                        })
+                        .unwrap_or(true)
+                });
 
-                if !cmd_active && cooled_down {
+                if !cmd_active && ready_time {
                     ws.pending_rescan = false;
+                    ws.next_rescan_at = None;
                     ws.last_reconcile_at = Some(now);
                     let w = writer.clone();
                     let ws_id = ws.id;
@@ -272,6 +344,9 @@ impl WatcherManager {
                 Err(e) => {
                     warn!(ws = msg.workspace_id, err = %e, "notify watcher error; scheduling rescan");
                     ws.pending_rescan = true;
+                    ws.next_rescan_at = None;
+                    ws.error_retry_count = 0;
+                    ws.error_backoff_logged = false;
                 }
             }
         }
@@ -285,6 +360,9 @@ impl WatcherManager {
     ) {
         if event.need_rescan() {
             ws.pending_rescan = true;
+            ws.next_rescan_at = None;
+            ws.error_retry_count = 0;
+            ws.error_backoff_logged = false;
         }
 
         for path in &event.paths {
@@ -330,6 +408,8 @@ impl WatcherManager {
                 continue;
             }
 
+            ws.error_retry_count = 0;
+            ws.error_backoff_logged = false;
             ws.debouncer.push(PathBuf::from(rel_path), now);
         }
     }

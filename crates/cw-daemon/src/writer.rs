@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cw_core::cas::CasStore;
 use cw_core::config::CwConfig;
@@ -25,6 +25,12 @@ const WRITER_CHANNEL_CAP: usize = 4096;
 const FILE_BATCH_MAX: usize = 64;
 const RECONCILE_SLICE_MAX: usize = 64;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RescanReason {
+    CatchUp,
+    ErrorRetry,
+}
+
 #[derive(Debug)]
 enum FileEvent {
     FileChanged {
@@ -37,10 +43,6 @@ enum FileEvent {
         workspace_id: i64,
         workspace_root: PathBuf,
     },
-    RefreshCwignore {
-        workspace_id: i64,
-        workspace_root: PathBuf,
-    },
 }
 
 #[derive(Debug)]
@@ -50,6 +52,10 @@ enum CtrlCmd {
         workspace_root: PathBuf,
         now_ms: i64,
         reply: oneshot::Sender<Result<usize, String>>,
+    },
+    RefreshCwignore {
+        workspace_id: i64,
+        workspace_root: PathBuf,
     },
     ShellCmdEnd {
         cwd: String,
@@ -88,7 +94,8 @@ pub struct WriterHandle {
     ctrl_tx: Sender<CtrlCmd>,
     shutdown_flag: Arc<AtomicBool>,
     wake: Arc<(Mutex<()>, Condvar)>,
-    rescan_needed: Arc<Mutex<HashSet<i64>>>,
+    rescan_needed: Arc<Mutex<HashMap<i64, RescanReason>>>,
+    reconcile_clean: Arc<Mutex<HashSet<i64>>>,
 }
 
 impl WriterHandle {
@@ -97,12 +104,14 @@ impl WriterHandle {
         let (ctrl_tx, ctrl_rx) = mpsc::channel::<CtrlCmd>();
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let wake = Arc::new((Mutex::new(()), Condvar::new()));
-        let rescan_needed = Arc::new(Mutex::new(HashSet::new()));
+        let rescan_needed = Arc::new(Mutex::new(HashMap::new()));
+        let reconcile_clean = Arc::new(Mutex::new(HashSet::new()));
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
         let flag_cl = Arc::clone(&shutdown_flag);
         let wake_cl = Arc::clone(&wake);
         let rescan_cl = Arc::clone(&rescan_needed);
+        let clean_cl = Arc::clone(&reconcile_clean);
         thread::Builder::new()
             .name("cw-sqlite-writer".to_string())
             .spawn(move || {
@@ -130,6 +139,7 @@ impl WriterHandle {
                     flag_cl,
                     wake_cl,
                     rescan_cl,
+                    clean_cl,
                 );
             })
             .map_err(|e| format!("failed spawning writer thread: {e}"))?;
@@ -144,6 +154,7 @@ impl WriterHandle {
             shutdown_flag,
             wake,
             rescan_needed,
+            reconcile_clean,
         })
     }
 
@@ -151,8 +162,16 @@ impl WriterHandle {
         self.wake.1.notify_one();
     }
 
-    pub fn take_rescan_requests(&self) -> Vec<i64> {
+    pub fn take_rescan_requests(&self) -> Vec<(i64, RescanReason)> {
         if let Ok(mut guard) = self.rescan_needed.lock() {
+            guard.drain().collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn take_clean_reconciles(&self) -> Vec<i64> {
+        if let Ok(mut guard) = self.reconcile_clean.lock() {
             guard.drain().collect()
         } else {
             Vec::new()
@@ -161,8 +180,8 @@ impl WriterHandle {
 
     pub fn invalidate_cwignore(&self, workspace_id: i64, workspace_root: PathBuf) {
         if self
-            .file_tx
-            .try_send(FileEvent::RefreshCwignore {
+            .ctrl_tx
+            .send(CtrlCmd::RefreshCwignore {
                 workspace_id,
                 workspace_root,
             })
@@ -309,7 +328,34 @@ struct ActiveReconcile {
     cwignore: Vec<String>,
     remaining: VecDeque<String>,
     recorded_total: usize,
+    rescan_after_finish: bool,
+    had_errors: bool,
     reply: Option<oneshot::Sender<Result<usize, String>>>,
+}
+
+fn record_rescan(
+    map: &Arc<Mutex<HashMap<i64, RescanReason>>>,
+    ws_id: i64,
+    reason: RescanReason,
+) {
+    if let Ok(mut g) = map.lock() {
+        match g.get_mut(&ws_id) {
+            Some(existing) if reason == RescanReason::CatchUp => {
+                *existing = RescanReason::CatchUp;
+            }
+            Some(_) => {}
+            None => {
+                g.insert(ws_id, reason);
+            }
+        }
+    }
+}
+
+fn current_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 fn finish_shutdown(
@@ -339,6 +385,7 @@ fn finish_shutdown(
             CtrlCmd::ReconcileWorkspace { reply, .. } => {
                 let _ = reply.send(Err("daemon shutting down".to_string()));
             }
+            CtrlCmd::RefreshCwignore { .. } => {}
             CtrlCmd::ShellCmdEnd { reply, .. } => {
                 let _ = reply.send(Err("daemon shutting down".to_string()));
             }
@@ -364,7 +411,8 @@ fn actor_loop(
     ctrl_rx: Receiver<CtrlCmd>,
     shutdown_flag: Arc<AtomicBool>,
     wake: Arc<(Mutex<()>, Condvar)>,
-    rescan_needed: Arc<Mutex<HashSet<i64>>>,
+    rescan_needed: Arc<Mutex<HashMap<i64, RescanReason>>>,
+    reconcile_clean: Arc<Mutex<HashSet<i64>>>,
 ) {
     let mut cwignore_cache: HashMap<i64, Vec<String>> = HashMap::new();
     let mut paused_cache: HashMap<i64, bool> = HashMap::new();
@@ -427,13 +475,23 @@ fn actor_loop(
                                 );
                                 return;
                             }
-                            let already_queued = active_reconcile
-                                .as_ref()
-                                .is_some_and(|a| a.workspace_id == workspace_id)
-                                || pending_reconciles
-                                    .iter()
-                                    .any(|p| p.workspace_id == workspace_id);
-                            if already_queued {
+                            let mut queued_match = false;
+                            if let Some(active) = active_reconcile.as_mut() {
+                                if active.workspace_id == workspace_id {
+                                    active.rescan_after_finish = true;
+                                    queued_match = true;
+                                }
+                            }
+                            if !queued_match {
+                                for pending in pending_reconciles.iter_mut() {
+                                    if pending.workspace_id == workspace_id {
+                                        pending.rescan_after_finish = true;
+                                        queued_match = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if queued_match {
                                 let _ = reply.send(Ok(0));
                             } else {
                                 paused_cache.remove(&workspace_id);
@@ -456,6 +514,9 @@ fn actor_loop(
                                         &workspace_root,
                                     ) {
                                         Ok(candidates) if candidates.is_empty() => {
+                                            if let Ok(mut g) = reconcile_clean.lock() {
+                                                g.insert(workspace_id);
+                                            }
                                             let _ = reply.send(Ok(0));
                                         }
                                         Ok(candidates) => {
@@ -466,6 +527,8 @@ fn actor_loop(
                                                 cwignore: cw,
                                                 remaining: VecDeque::from(candidates),
                                                 recorded_total: 0,
+                                                rescan_after_finish: false,
+                                                had_errors: false,
                                                 reply: Some(reply),
                                             });
                                         }
@@ -473,6 +536,23 @@ fn actor_loop(
                                             let _ = reply.send(Err(e.to_string()));
                                         }
                                     }
+                                }
+                            }
+                        }
+                        CtrlCmd::RefreshCwignore {
+                            workspace_id,
+                            workspace_root,
+                        } => {
+                            let fresh = read_cwignore(&workspace_root);
+                            cwignore_cache.insert(workspace_id, fresh.clone());
+                            if let Some(active) = active_reconcile.as_mut() {
+                                if active.workspace_id == workspace_id {
+                                    active.cwignore = fresh.clone();
+                                }
+                            }
+                            for pending in pending_reconciles.iter_mut() {
+                                if pending.workspace_id == workspace_id {
+                                    pending.cwignore = fresh.clone();
                                 }
                             }
                         }
@@ -538,13 +618,13 @@ fn actor_loop(
                             let _ = reply.send(());
                         }
                         CtrlCmd::Shutdown { reply } => {
-                            let _ = reply.send(());
                             finish_shutdown(
                                 conn,
                                 &ctrl_rx,
                                 &mut active_reconcile,
                                 &mut pending_reconciles,
                             );
+                            let _ = reply.send(());
                             return;
                         }
                     }
@@ -585,53 +665,82 @@ fn actor_loop(
             }
             if let Some(mut rec) = active_reconcile.take() {
                 did_work = true;
-                let mut slice = Vec::with_capacity(RECONCILE_SLICE_MAX);
-                while slice.len() < RECONCILE_SLICE_MAX {
-                    match rec.remaining.pop_front() {
-                        Some(rel) => slice.push(BatchFileItem {
-                            rel_path: rel,
-                            now_ms: rec.now_ms,
-                        }),
-                        None => break,
-                    }
-                }
-                if !slice.is_empty() {
-                    match capture_file_revisions_batch_with_kind(
-                        conn,
-                        cas,
-                        rec.workspace_id,
-                        &rec.workspace_root,
-                        "daemon",
-                        Some("offline_change"),
-                        &slice,
-                        &rec.cwignore,
-                    ) {
-                        Ok(rep) => {
-                            rec.recorded_total += rep.recorded.len();
-                            if rep.had_errors {
-                                if let Ok(mut g) = rescan_needed.lock() {
-                                    g.insert(rec.workspace_id);
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            warn!(
-                                ws = rec.workspace_id,
-                                err = %e,
-                                "reconcile slice failed; scheduling rescan"
-                            );
-                            if let Ok(mut g) = rescan_needed.lock() {
-                                g.insert(rec.workspace_id);
-                            }
-                        }
-                    }
-                }
-                if rec.remaining.is_empty() || shutdown_flag.load(Ordering::Acquire) {
+                if is_workspace_paused(conn, rec.workspace_id) {
+                    paused_cache.insert(rec.workspace_id, true);
                     if let Some(reply) = rec.reply.take() {
                         let _ = reply.send(Ok(rec.recorded_total));
                     }
                 } else {
-                    active_reconcile = Some(rec);
+                    let slice_now_ms = current_epoch_ms().max(rec.now_ms);
+                    let mut slice = Vec::with_capacity(RECONCILE_SLICE_MAX);
+                    while slice.len() < RECONCILE_SLICE_MAX {
+                        match rec.remaining.pop_front() {
+                            Some(rel) => slice.push(BatchFileItem {
+                                rel_path: rel,
+                                now_ms: slice_now_ms,
+                            }),
+                            None => break,
+                        }
+                    }
+                    if !slice.is_empty() {
+                        match capture_file_revisions_batch_with_kind(
+                            conn,
+                            cas,
+                            rec.workspace_id,
+                            &rec.workspace_root,
+                            "daemon",
+                            Some("offline_change"),
+                            &slice,
+                            &rec.cwignore,
+                        ) {
+                            Ok(rep) => {
+                                rec.recorded_total += rep.recorded.len();
+                                if rep.had_errors {
+                                    rec.had_errors = true;
+                                    record_rescan(
+                                        &rescan_needed,
+                                        rec.workspace_id,
+                                        RescanReason::ErrorRetry,
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                warn!(
+                                    ws = rec.workspace_id,
+                                    err = %e,
+                                    "reconcile slice failed; scheduling rescan"
+                                );
+                                rec.had_errors = true;
+                                record_rescan(
+                                    &rescan_needed,
+                                    rec.workspace_id,
+                                    RescanReason::ErrorRetry,
+                                );
+                            }
+                        }
+                    }
+                    if shutdown_flag.load(Ordering::Acquire) {
+                        if let Some(reply) = rec.reply.take() {
+                            let _ = reply.send(Ok(rec.recorded_total));
+                        }
+                    } else if rec.remaining.is_empty() {
+                        if let Some(reply) = rec.reply.take() {
+                            let _ = reply.send(Ok(rec.recorded_total));
+                        }
+                        if rec.rescan_after_finish {
+                            record_rescan(
+                                &rescan_needed,
+                                rec.workspace_id,
+                                RescanReason::CatchUp,
+                            );
+                        } else if !rec.had_errors {
+                            if let Ok(mut g) = reconcile_clean.lock() {
+                                g.insert(rec.workspace_id);
+                            }
+                        }
+                    } else {
+                        active_reconcile = Some(rec);
+                    }
                 }
             }
         }
@@ -654,7 +763,7 @@ fn drain_and_process_file_batch(
     shutdown_flag: &AtomicBool,
     cwignore_cache: &mut HashMap<i64, Vec<String>>,
     paused_cache: &mut HashMap<i64, bool>,
-    rescan_needed: &Arc<Mutex<HashSet<i64>>>,
+    rescan_needed: &Arc<Mutex<HashMap<i64, RescanReason>>>,
 ) -> bool {
     let mut file_events: Vec<(i64, PathBuf, String, i64)> = Vec::new();
     let mut branch_updates: HashMap<i64, PathBuf> = HashMap::new();
@@ -676,13 +785,6 @@ fn drain_and_process_file_batch(
                 workspace_root,
             }) => {
                 branch_updates.insert(workspace_id, workspace_root);
-                count += 1;
-            }
-            Ok(FileEvent::RefreshCwignore {
-                workspace_id,
-                workspace_root,
-            }) => {
-                cwignore_cache.insert(workspace_id, read_cwignore(&workspace_root));
                 count += 1;
             }
             Err(_) => break,
@@ -719,7 +821,7 @@ fn process_file_batch(
     batch: Vec<(i64, PathBuf, String, i64)>,
     cwignore_cache: &mut HashMap<i64, Vec<String>>,
     paused_cache: &mut HashMap<i64, bool>,
-    rescan_needed: &Arc<Mutex<HashSet<i64>>>,
+    rescan_needed: &Arc<Mutex<HashMap<i64, RescanReason>>>,
 ) {
     // Group unique latest file events per workspace preserving (now_ms, original_index) order.
     struct WorkspaceFileGroup {
@@ -790,9 +892,7 @@ fn process_file_batch(
         ) {
             Ok(rep) => {
                 if rep.had_errors {
-                    if let Ok(mut g) = rescan_needed.lock() {
-                        g.insert(ws_id);
-                    }
+                    record_rescan(rescan_needed, ws_id, RescanReason::ErrorRetry);
                 }
                 for (rel_path, rev) in rep.recorded {
                     debug!(
@@ -805,9 +905,7 @@ fn process_file_batch(
             }
             Err(e) => {
                 warn!(ws = ws_id, err = %e, "daemon batch file capture failed; scheduling rescan");
-                if let Ok(mut g) = rescan_needed.lock() {
-                    g.insert(ws_id);
-                }
+                record_rescan(rescan_needed, ws_id, RescanReason::ErrorRetry);
             }
         }
     }
