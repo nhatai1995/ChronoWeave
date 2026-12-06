@@ -146,12 +146,22 @@ fn setup_powershell_profile_backup_wrappers_and_uninstall() {
         "sentinel_bak_do_not_overwrite"
     );
 
-    // 3. Real Windows PowerShell fail-open check (daemon NOT running):
-    //    must chain upstream prompt and preserve $LASTEXITCODE == 7!
+    // 3. Real Windows PowerShell fail-open & I5 ($? / $LASTEXITCODE) + warm latency check (daemon OFF):
     #[cfg(windows)]
     {
         let ps_script = format!(
-            "$ErrorActionPreference = 'Stop'; . '{}'; cmd /c exit 7; $p = prompt; $saved = $LASTEXITCODE; Write-Output \"PROMPT=$p|CODE=$saved\"",
+            "$ErrorActionPreference = 'Stop'; \
+             . '{}'; \
+             $script:__cw_orig_prompt = {{ \"OK=$?|CODE=$LASTEXITCODE\" }}; \
+             cmd /c exit 7; \
+             $p1 = prompt; \
+             $saved = $LASTEXITCODE; \
+             $null = prompt; \
+             $sw = [System.Diagnostics.Stopwatch]::StartNew(); \
+             for ($i = 0; $i -lt 10; $i++) {{ $null = prompt }}; \
+             $sw.Stop(); \
+             $avgMs = $sw.Elapsed.TotalMilliseconds / 10.0; \
+             Write-Output \"PROMPT=$p1|SAVED=$saved|AVG_OFF_MS=$([math]::Round($avgMs,2))\"",
             profile_str.replace('\'', "''")
         );
         let ps_out = Command::new("powershell.exe")
@@ -166,8 +176,17 @@ fn setup_powershell_profile_backup_wrappers_and_uninstall() {
         );
         let stdout = String::from_utf8_lossy(&ps_out.stdout);
         assert!(
-            stdout.contains("PROMPT=CUSTOM_PS> |CODE=7"),
-            "unexpected powershell prompt output: {stdout}"
+            stdout.contains("PROMPT=OK=False|CODE=7|SAVED=7"),
+            "unexpected powershell prompt/status preservation output: {stdout}"
+        );
+        let avg_val: f64 = stdout
+            .split("AVG_OFF_MS=")
+            .nth(1)
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(999.0);
+        assert!(
+            avg_val < 10.0,
+            "fail-open prompt latency should be < 10 ms warm, got {avg_val} ms ({stdout})"
         );
     }
 
@@ -220,12 +239,13 @@ fn daemon_start_status_gc_live_powershell_hook_and_stop() {
     assert!(status_out.status.success());
     let status_txt = String::from_utf8_lossy(&status_out.stdout);
     assert!(status_txt.contains("status=running"), "status: {status_txt}");
+    assert!(status_txt.contains("version="), "status missing version: {status_txt}");
 
-    // Live PowerShell prompt hook delivery over .NET NamedPipeClientStream!
+    // Live PowerShell prompt hook delivery + I2 stale $LASTEXITCODE regression check!
     #[cfg(windows)]
     {
         let ps_stdin = format!(
-            "$ErrorActionPreference = 'Stop'\n. '{}'\ncmd /c echo ps-live-marker\n$p = prompt\nWrite-Output \"PROMPT=$p|CODE=$LASTEXITCODE\"\nexit 0\n",
+            ". '{}'\ncmd /c echo ps-live-marker\n$p1 = prompt\ncmd /c exit 7\n$p2 = prompt\n$null = Get-Location\n$p3 = prompt\nWrite-Output \"PROMPT1=$p1|CODE=$LASTEXITCODE\"\nexit 0\n",
             profile_str.replace('\'', "''")
         );
         let mut child = Command::new("powershell.exe")
@@ -251,11 +271,12 @@ fn daemon_start_status_gc_live_powershell_hook_and_stop() {
         );
         let stdout = String::from_utf8_lossy(&ps_out.stdout);
         assert!(
-            stdout.contains("PROMPT=UPSTREAM> |CODE=0"),
+            stdout.contains("PROMPT1=UPSTREAM> "),
             "unexpected powershell prompt output: {stdout}"
         );
         let db_path = data.path().join("graph.db");
-        let mut recorded = false;
+        let mut recorded_marker = false;
+        let mut recorded_get_loc_ok = false;
         for _ in 0..30 {
             let conn = Connection::open(&db_path).unwrap();
             let cnt: i64 = conn
@@ -265,40 +286,44 @@ fn daemon_start_status_gc_live_powershell_hook_and_stop() {
                     |r| r.get(0),
                 )
                 .unwrap_or(0);
-            if cnt > 0 {
-                recorded = true;
+            let loc_ok: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM command_runs WHERE source = 'powershell' AND command_redacted LIKE '%Get-Location%' AND status = 'ok' AND exit_code = 0",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if cnt > 0 && loc_ok > 0 {
+                recorded_marker = true;
+                recorded_get_loc_ok = true;
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
         let mut rows_debug = Vec::new();
-        let conn = Connection::open(&db_path).unwrap();
-        let mut stmt = conn
-            .prepare("SELECT source, command_redacted, status, cwd FROM command_runs")
-            .unwrap();
-        let iter = stmt
-            .query_map([], |r| {
-                Ok(format!(
-                    "{}|{}|{}|{}",
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?
-                ))
-            })
-            .unwrap();
-        for item in iter.flatten() {
-            rows_debug.push(item);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            let mut stmt = conn
+                .prepare("SELECT source, command_redacted, status, COALESCE(exit_code, -999) FROM command_runs")
+                .unwrap();
+            let iter = stmt
+                .query_map([], |r| {
+                    Ok(format!(
+                        "{}|{}|{}|{}",
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i32>(3)?
+                    ))
+                })
+                .unwrap();
+            for item in iter.flatten() {
+                rows_debug.push(item);
+            }
         }
-        let log_txt = fs::read_dir(data.path().join("logs"))
-            .ok()
-            .and_then(|mut it| it.next())
-            .and_then(|e| e.ok())
-            .and_then(|e| fs::read_to_string(e.path()).ok())
-            .unwrap_or_default();
         assert!(
-            recorded,
-            "live PowerShell prompt hook did not deliver command to chronoweave-daemon; stdout={stdout:?}, rows={rows_debug:?}, log={log_txt:?}"
+            recorded_marker && recorded_get_loc_ok,
+            "expected ps-live-marker and Get-Location (status=ok, exit_code=0 despite prior exit 7); stdout={stdout:?}, rows={rows_debug:?}"
         );
     }
 

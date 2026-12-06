@@ -3,6 +3,8 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cw_core::cas::CasStore;
@@ -11,7 +13,8 @@ use cw_core::db::{init_db, open_db_with_timeout};
 use cw_core::gc::run_gc;
 use cw_core::ipc::{pipe_full_path, DaemonRequest, DaemonResponse};
 
-/// Sends a single NDJSON request to `chronoweave-daemon` and returns its response.
+/// Sends a single NDJSON request to `chronoweave-daemon` with a bounded worker timeout
+/// and returns its response after validating server identity on Windows.
 pub fn send_daemon_request(
     dir: &Path,
     req: &DaemonRequest,
@@ -21,58 +24,186 @@ pub fn send_daemon_request(
     let mut payload = serde_json::to_string(req).map_err(|e| e.to_string())?;
     payload.push('\n');
 
-    #[cfg(windows)]
-    {
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(10));
-        let mut file = loop {
-            match OpenOptions::new().read(true).write(true).open(&endpoint) {
-                Ok(f) => break f,
-                Err(e) if is_pipe_busy(&e) && Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(e) => return Err(format!("daemon pipe `{endpoint}` unavailable: {e}")),
+    let wait_ms = timeout_ms.max(200);
+    let (tx, rx) = mpsc::sync_channel::<Result<DaemonResponse, String>>(1);
+
+    thread::spawn(move || {
+        let res = send_blocking(&endpoint, &payload, wait_ms);
+        let _ = tx.send(res);
+    });
+
+    rx.recv_timeout(Duration::from_millis(wait_ms.saturating_add(250)))
+        .map_err(|_| format!("daemon IPC timed out after {wait_ms} ms"))?
+}
+
+#[cfg(windows)]
+fn send_blocking(endpoint: &str, payload: &str, timeout_ms: u64) -> Result<DaemonResponse, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(10));
+    let mut file = loop {
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+            .open(endpoint)
+        {
+            Ok(f) => break f,
+            Err(e) if is_pipe_busy(&e) && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
             }
-        };
-        file.write_all(payload.as_bytes())
-            .map_err(|e| format!("failed writing daemon request: {e}"))?;
-        file.flush()
-            .map_err(|e| format!("failed flushing daemon request: {e}"))?;
-
-        let mut reader = BufReader::new(file);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .map_err(|e| format!("failed reading daemon response: {e}"))?;
-        if line.trim().is_empty() {
-            return Err("daemon closed connection without response".to_string());
+            Err(e) => return Err(format!("daemon pipe `{endpoint}` unavailable: {e}")),
         }
-        serde_json::from_str::<DaemonResponse>(line.trim())
-            .map_err(|e| format!("invalid daemon response JSON: {e}"))
+    };
+
+    verify_pipe_server_same_user(file.as_raw_handle() as _)?;
+
+    file.write_all(payload.as_bytes())
+        .map_err(|e| format!("failed writing daemon request: {e}"))?;
+    file.flush()
+        .map_err(|e| format!("failed flushing daemon request: {e}"))?;
+
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|e| format!("failed reading daemon response: {e}"))?;
+    if line.trim().is_empty() {
+        return Err("daemon closed connection without response".to_string());
+    }
+    serde_json::from_str::<DaemonResponse>(line.trim())
+        .map_err(|e| format!("invalid daemon response JSON: {e}"))
+}
+
+#[cfg(windows)]
+fn verify_pipe_server_same_user(pipe_handle: windows_sys::Win32::Foundation::HANDLE) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE};
+    use windows_sys::Win32::Security::{EqualSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
     }
 
-    #[cfg(not(windows))]
-    {
-        use std::os::unix::net::UnixStream;
-        let _ = timeout_ms;
-        let mut stream = UnixStream::connect(&endpoint)
-            .map_err(|e| format!("daemon socket `{endpoint}` unavailable: {e}"))?;
-        stream
-            .set_read_timeout(Some(Duration::from_millis(timeout_ms.max(100))))
-            .ok();
-        stream
-            .write_all(payload.as_bytes())
-            .map_err(|e| format!("failed writing daemon request: {e}"))?;
-        stream
-            .flush()
-            .map_err(|e| format!("failed flushing daemon request: {e}"))?;
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .map_err(|e| format!("failed reading daemon response: {e}"))?;
-        serde_json::from_str::<DaemonResponse>(line.trim())
-            .map_err(|e| format!("invalid daemon response JSON: {e}"))
+    fn read_token_user_buf(token: HANDLE) -> Result<Vec<u8>, String> {
+        let mut needed = 0u32;
+        let ok1 = unsafe { GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed) };
+        if ok1 == 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
+                return Err(format!("GetTokenInformation size failed: {err}"));
+            }
+        }
+        if needed == 0 {
+            return Err("GetTokenInformation returned empty TokenUser".to_string());
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok2 = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                buf.as_mut_ptr().cast::<c_void>(),
+                needed,
+                &mut needed,
+            )
+        };
+        if ok2 == 0 {
+            return Err(format!(
+                "GetTokenInformation failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(buf)
     }
+
+    let mut server_pid = 0u32;
+    let ok_pid = unsafe { GetNamedPipeServerProcessId(pipe_handle, &mut server_pid) };
+    if ok_pid == 0 || server_pid == 0 {
+        return Err(format!(
+            "refusing daemon pipe: GetNamedPipeServerProcessId failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+
+    let server_proc =
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, server_pid) };
+    if server_proc.is_null() {
+        return Err(format!(
+            "refusing daemon pipe (pid={server_pid}): cannot verify server identity ({})",
+            io::Error::last_os_error()
+        ));
+    }
+    let _proc_guard = HandleGuard(server_proc);
+
+    let mut server_tok: HANDLE = ptr::null_mut();
+    if unsafe { OpenProcessToken(server_proc, TOKEN_QUERY, &mut server_tok) } == 0 {
+        return Err(format!(
+            "refusing daemon pipe (pid={server_pid}): OpenProcessToken failed ({})",
+            io::Error::last_os_error()
+        ));
+    }
+    let _srv_tok_guard = HandleGuard(server_tok);
+
+    let mut my_tok: HANDLE = ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut my_tok) } == 0 {
+        return Err(format!(
+            "cannot query current process token: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let _my_tok_guard = HandleGuard(my_tok);
+
+    let srv_buf = read_token_user_buf(server_tok)?;
+    let my_buf = read_token_user_buf(my_tok)?;
+    let srv_user = unsafe { &*(srv_buf.as_ptr().cast::<TOKEN_USER>()) };
+    let my_user = unsafe { &*(my_buf.as_ptr().cast::<TOKEN_USER>()) };
+
+    let same = unsafe { EqualSid(srv_user.User.Sid, my_user.User.Sid) };
+    if same == 0 {
+        return Err(format!(
+            "SECURITY VIOLATION: refusing named pipe server (pid={server_pid}) owned by another user"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn send_blocking(endpoint: &str, payload: &str, timeout_ms: u64) -> Result<DaemonResponse, String> {
+    use std::os::unix::net::UnixStream;
+    let mut stream =
+        UnixStream::connect(endpoint).map_err(|e| format!("daemon socket `{endpoint}` unavailable: {e}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(timeout_ms.max(100))))
+        .ok();
+    stream
+        .write_all(payload.as_bytes())
+        .map_err(|e| format!("failed writing daemon request: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("failed flushing daemon request: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|e| format!("failed reading daemon response: {e}"))?;
+    serde_json::from_str::<DaemonResponse>(line.trim())
+        .map_err(|e| format!("invalid daemon response JSON: {e}"))
 }
 
 #[cfg(windows)]
@@ -103,11 +234,12 @@ pub fn find_daemon_binary() -> Option<PathBuf> {
     None
 }
 
-/// Spawns `chronoweave-daemon` detached/hidden (zero console window on Windows)
+/// Spawns `chronoweave-daemon` detached/hidden (zero console window & zero inherited handles on Windows)
 /// and waits until its Named Pipe answers `Ping`.
 pub fn spawn_daemon_hidden(dir: &Path) -> Result<DaemonResponse, String> {
-    if let Ok(resp) = send_daemon_request(dir, &DaemonRequest::Ping, 150) {
+    if let Ok(resp) = send_daemon_request(dir, &DaemonRequest::Ping, 200) {
         if resp.ok {
+            warn_if_version_mismatch(&resp);
             return Ok(resp);
         }
     }
@@ -134,18 +266,30 @@ pub fn spawn_daemon_hidden(dir: &Path) -> Result<DaemonResponse, String> {
 
     let deadline = Instant::now() + Duration::from_millis(3000);
     while Instant::now() < deadline {
-        if let Ok(resp) = send_daemon_request(dir, &DaemonRequest::Ping, 100) {
+        if let Ok(resp) = send_daemon_request(dir, &DaemonRequest::Ping, 200) {
             if resp.ok {
+                warn_if_version_mismatch(&resp);
                 return Ok(resp);
             }
         }
-        std::thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(50));
     }
 
     Err(format!(
         "timed out waiting for chronoweave-daemon pipe at {}",
         pipe_full_path(dir)
     ))
+}
+
+fn warn_if_version_mismatch(resp: &DaemonResponse) {
+    let expected = env!("CARGO_PKG_VERSION");
+    if let Some(ref running_ver) = resp.version {
+        if running_ver != expected {
+            eprintln!(
+                "WARNING: running chronoweave-daemon version ({running_ver}) differs from cw ({expected}); run `cw daemon stop` and restart."
+            );
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -248,14 +392,14 @@ pub fn cmd_daemon_stop() -> Result<(), String> {
         Ok(resp) => {
             let deadline = Instant::now() + Duration::from_millis(3000);
             while Instant::now() < deadline {
-                if send_daemon_request(&dir, &DaemonRequest::Ping, 50).is_err() {
+                if send_daemon_request(&dir, &DaemonRequest::Ping, 200).is_err() {
                     println!(
                         "Stopped chronoweave-daemon cleanly (pid={}).",
                         resp.pid.unwrap_or(0)
                     );
                     return Ok(());
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                thread::sleep(Duration::from_millis(50));
             }
             println!(
                 "Sent stop signal to chronoweave-daemon (pid={}).",
@@ -272,14 +416,16 @@ pub fn cmd_daemon_stop() -> Result<(), String> {
 
 pub fn cmd_daemon_status() -> Result<(), String> {
     let dir = data_dir().map_err(|e| format!("data_dir error: {e}"))?;
-    match send_daemon_request(&dir, &DaemonRequest::Status, 400) {
+    match send_daemon_request(&dir, &DaemonRequest::Status, 500) {
         Ok(resp) => {
+            warn_if_version_mismatch(&resp);
             println!(
-                "status={} pid={} watched_workspaces={} uptime_secs={}",
+                "status={} pid={} watched_workspaces={} uptime_secs={} version={}",
                 resp.message,
                 resp.pid.unwrap_or(0),
                 resp.watched_workspaces.unwrap_or(0),
-                resp.uptime_secs.unwrap_or(0)
+                resp.uptime_secs.unwrap_or(0),
+                resp.version.as_deref().unwrap_or("unknown")
             );
             Ok(())
         }

@@ -23,3 +23,8 @@ cw setup --wrap-build
 - `mcp_config.json` — registers `chronoweave-mcp` over stdio.
 - `rules/AGENTS.md` — guidance on checking Work Capsules, file history, and checkpoints.
 - `skills/chronoweave-context/SKILL.md` — structured triage, cross-agent handoff, and safe rollback procedure.
+
+## Security Note on Windows
+
+The static bundle manifests (`hooks.json` and `mcp_config.json`) reference `cw` and `chronoweave-mcp` on `PATH` for portability. For untrusted repositories on Windows, prefer running `cw hook install --client antigravity` and `cw mcp install --client antigravity` (or editing the plugin files to use absolute binary paths) so workspace-local `cw.cmd` / `cw.bat` files cannot shadow your installed binaries.
+

@@ -207,13 +207,14 @@ pub fn cmd_rollback(
 
     let prefix = if report.dry_run { "[dry-run] " } else { "" };
     println!(
-        "{prefix}Rollback target: checkpoint #{} ({}) | restored={} reset_to_head={} deleted={} untouched_untracked={} safety_backup={}",
+        "{prefix}Rollback target: checkpoint #{} ({}) | restored={} reset_to_head={} deleted={} untouched_untracked={} untouched_skipped={} safety_backup={}",
         report.checkpoint_id,
         report.label,
         report.restored_files.len(),
         report.reset_to_head_files.len(),
         report.deleted_files.len(),
         report.untouched_untracked_files.len(),
+        report.untouched_skipped_files.len(),
         report
             .safety_checkpoint_id
             .map(|id| format!("#{id}"))
@@ -230,6 +231,9 @@ pub fn cmd_rollback(
     }
     for p in &report.untouched_untracked_files {
         println!("  untouched_untracked (pass --force to delete): {p}");
+    }
+    for p in &report.untouched_skipped_files {
+        println!("  untouched_skipped (binary/non-utf8/oversized): {p}");
     }
     Ok(())
 }
