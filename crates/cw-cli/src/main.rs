@@ -1,5 +1,6 @@
 mod commands;
 mod common;
+mod hook_antigravity;
 mod hook_claude;
 mod install;
 mod run_cmd;
@@ -108,6 +109,10 @@ enum HookAction {
     ClaudeCode {
         event: String,
     },
+    /// Antigravity lifecycle hook entrypoint (reads JSON payload from stdin, always fail-open).
+    Antigravity {
+        event: String,
+    },
     /// Installs ChronoWeave lifecycle hooks safely into client settings.
     Install {
         #[arg(long)]
@@ -135,6 +140,10 @@ fn main() {
         Commands::Hook { action } => match action {
             HookAction::ClaudeCode { event } => {
                 hook_claude::run_hook(&event, &overrides);
+                0
+            }
+            HookAction::Antigravity { event } => {
+                hook_antigravity::run_hook(&event, &overrides);
                 0
             }
             HookAction::Install {

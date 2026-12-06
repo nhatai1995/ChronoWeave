@@ -18,20 +18,33 @@ const CLAUDE_HOOK_EVENTS: &[(&str, &str)] = &[
     ("Stop", ""),
 ];
 
+const AGY_TOOL_MATCHER: &str =
+    "run_command|edit_file|write_file|replace_file_content|multi_replace_file_content";
+
 pub fn install_hooks(
     client: &str,
     dry_run: bool,
     global: bool,
     workspace: Option<&Path>,
 ) -> Result<(), String> {
-    if !client.eq_ignore_ascii_case("claude-code") {
-        return Err(format!(
-            "unsupported hook client `{client}` in M1 (supported: claude-code; Antigravity arrives in M1.5)"
-        ));
+    if client.eq_ignore_ascii_case("claude-code") {
+        return install_claude_hooks(dry_run, global, workspace);
     }
+    if client.eq_ignore_ascii_case("antigravity") {
+        return install_antigravity_hooks(dry_run, global, workspace);
+    }
+    Err(format!(
+        "unsupported hook client `{client}` (supported: claude-code, antigravity)"
+    ))
+}
 
+fn install_claude_hooks(
+    dry_run: bool,
+    global: bool,
+    workspace: Option<&Path>,
+) -> Result<(), String> {
     let target = resolve_claude_settings_path(global, workspace)?;
-    let exe_cmd_prefix = resolve_cw_exe_command()?;
+    let exe_cmd_prefix = resolve_cw_exe_command(true)?;
     let mut root = read_json_object(&target)?;
 
     let hooks_obj = ensure_object_field(&mut root, "hooks");
@@ -74,6 +87,57 @@ pub fn install_hooks(
     Ok(())
 }
 
+fn install_antigravity_hooks(
+    dry_run: bool,
+    global: bool,
+    workspace: Option<&Path>,
+) -> Result<(), String> {
+    let target = resolve_antigravity_hooks_path(global, workspace)?;
+    let exe_cmd_prefix = resolve_cw_exe_command(false)?;
+    let mut root = read_json_object(&target)?;
+
+    let cw_entry = json!({
+        "SessionStart": [{
+            "type": "command",
+            "command": format!("{exe_cmd_prefix} hook antigravity SessionStart"),
+            "timeout": 5
+        }],
+        "PreToolUse": [{
+            "matcher": AGY_TOOL_MATCHER,
+            "hooks": [{
+                "type": "command",
+                "command": format!("{exe_cmd_prefix} hook antigravity PreToolUse"),
+                "timeout": 5
+            }]
+        }],
+        "PostToolUse": [{
+            "matcher": AGY_TOOL_MATCHER,
+            "hooks": [{
+                "type": "command",
+                "command": format!("{exe_cmd_prefix} hook antigravity PostToolUse"),
+                "timeout": 5
+            }]
+        }],
+        "Stop": [{
+            "type": "command",
+            "command": format!("{exe_cmd_prefix} hook antigravity Stop"),
+            "timeout": 5
+        }]
+    });
+    root.insert("chronoweave".to_string(), cw_entry);
+
+    let pretty = serde_json::to_string_pretty(&Value::Object(root)).map_err(|e| e.to_string())?;
+    if dry_run {
+        println!("[dry-run] Target: {}", target.display());
+        println!("{pretty}");
+        return Ok(());
+    }
+
+    write_atomic_with_backup(&target, format!("{pretty}\n").as_bytes())?;
+    println!("Installed ChronoWeave Antigravity hooks into {}", target.display());
+    Ok(())
+}
+
 pub fn uninstall_hooks(
     client: &str,
     global: bool,
@@ -82,30 +146,49 @@ pub fn uninstall_hooks(
     workspace: Option<&Path>,
     overrides: &CliOverrides,
 ) -> Result<(), String> {
-    if !client.eq_ignore_ascii_case("claude-code") {
-        return Err(format!("unsupported hook client `{client}` in M1 (supported: claude-code)"));
-    }
-
-    let target = resolve_claude_settings_path(global, workspace)?;
-    if target.exists() {
-        let mut root = read_json_object(&target)?;
-        if let Some(Value::Object(hooks_obj)) = root.get_mut("hooks") {
-            strip_chronoweave_hooks(hooks_obj);
-            if hooks_obj.is_empty() {
-                root.remove("hooks");
+    if client.eq_ignore_ascii_case("claude-code") {
+        let target = resolve_claude_settings_path(global, workspace)?;
+        if target.exists() {
+            let mut root = read_json_object(&target)?;
+            if let Some(Value::Object(hooks_obj)) = root.get_mut("hooks") {
+                strip_chronoweave_hooks(hooks_obj);
+                if hooks_obj.is_empty() {
+                    root.remove("hooks");
+                }
             }
-        }
-        let pretty =
-            serde_json::to_string_pretty(&Value::Object(root)).map_err(|e| e.to_string())?;
-        if dry_run {
-            println!("[dry-run] Uninstall target: {}", target.display());
-            println!("{pretty}");
+            let pretty =
+                serde_json::to_string_pretty(&Value::Object(root)).map_err(|e| e.to_string())?;
+            if dry_run {
+                println!("[dry-run] Uninstall target: {}", target.display());
+                println!("{pretty}");
+            } else {
+                write_atomic_with_backup(&target, format!("{pretty}\n").as_bytes())?;
+                println!("Removed ChronoWeave hooks from {}", target.display());
+            }
         } else {
-            write_atomic_with_backup(&target, format!("{pretty}\n").as_bytes())?;
-            println!("Removed ChronoWeave hooks from {}", target.display());
+            println!("No Claude Code settings found at {}", target.display());
+        }
+    } else if client.eq_ignore_ascii_case("antigravity") {
+        let target = resolve_antigravity_hooks_path(global, workspace)?;
+        if target.exists() {
+            let mut root = read_json_object(&target)?;
+            root.remove("chronoweave");
+            let pretty =
+                serde_json::to_string_pretty(&Value::Object(root)).map_err(|e| e.to_string())?;
+            if dry_run {
+                println!("[dry-run] Uninstall target: {}", target.display());
+                println!("{pretty}");
+            } else {
+                write_atomic_with_backup(&target, format!("{pretty}\n").as_bytes())?;
+                println!("Removed ChronoWeave hooks from {}", target.display());
+            }
+        } else {
+            println!("No Antigravity hooks found at {}", target.display());
         }
     } else {
-        println!("No Claude Code settings found at {}", target.display());
+        return Err(format!(
+            "unsupported hook client `{client}` (supported: claude-code, antigravity)"
+        ));
     }
 
     if purge_data && !dry_run {
@@ -138,11 +221,28 @@ fn resolve_claude_settings_path(global: bool, workspace: Option<&Path>) -> Resul
     Ok(root.join(".claude").join("settings.local.json"))
 }
 
-fn resolve_cw_exe_command() -> Result<String, String> {
+fn resolve_antigravity_hooks_path(global: bool, workspace: Option<&Path>) -> Result<PathBuf, String> {
+    if global {
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+            .ok_or_else(|| "could not determine home directory".to_string())?;
+        return Ok(home.join(".gemini").join("config").join("hooks.json"));
+    }
+    let root = resolve_workspace_root(workspace).map_err(|e| format!("workspace error: {e}"))?;
+    Ok(root.join(".agents").join("hooks.json"))
+}
+
+fn resolve_cw_exe_command(forward_slashes: bool) -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
     let simplified = dunce::simplified(&exe);
-    let forward = simplified.to_string_lossy().replace('\\', "/");
-    Ok(format!("\"{forward}\""))
+    let raw = simplified.to_string_lossy();
+    let formatted = if forward_slashes {
+        raw.replace('\\', "/")
+    } else {
+        raw.into_owned()
+    };
+    Ok(format!("\"{formatted}\""))
 }
 
 fn read_json_object(path: &Path) -> Result<Map<String, Value>, String> {

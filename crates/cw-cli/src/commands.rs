@@ -275,5 +275,18 @@ pub fn cmd_doctor(workspace: Option<&Path>, overrides: &CliOverrides) -> bool {
         );
     }
 
+    let agy_hooks = ctx.workspace_root.join(".agents").join("hooks.json");
+    let has_agy_hooks = fs::read_to_string(&agy_hooks)
+        .map(|s| s.contains("hook antigravity"))
+        .unwrap_or(false);
+    if has_agy_hooks {
+        println!("[OK] antigravity hooks: installed in {}", agy_hooks.display());
+    } else {
+        println!(
+            "[WARN] antigravity hooks: not found in {} (run `cw hook install --client antigravity`)",
+            agy_hooks.display()
+        );
+    }
+
     healthy
 }
