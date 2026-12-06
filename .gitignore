@@ -5,3 +5,4 @@
 .claude/settings.local.json
 .agents/hooks.json
 fixtures/hook_probes/
+eval/m0/runs/
