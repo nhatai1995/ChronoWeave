@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::fs;
-use std::io;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -377,7 +378,10 @@ pub fn read_gitignore_rules(workspace_root: &Path) -> Vec<String> {
     rules
 }
 
-/// Evaluates root `.gitignore` rules (last-match-wins, `!` negation, trailing `/`, leading `/`, `*`/`?`/`**`).
+/// Evaluates `.gitignore` / `.git/info/exclude` rules (last-match-wins, `!` negation,
+/// trailing `/`, leading `/`, `*`/`?`/`**`), enforcing Git's directory-prefix exclusion rule:
+/// if an ancestor directory is excluded (including by un-slashed rules like `gencode`), files
+/// beneath it stay ignored and cannot be re-included by later `!` rules.
 pub fn is_gitignored(rel_path: &str, rules: &[String]) -> bool {
     if rules.is_empty() {
         return false;
@@ -387,6 +391,28 @@ pub fn is_gitignored(rel_path: &str, rules: &[String]) -> bool {
         return false;
     }
 
+    let segs: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return false;
+    }
+
+    // Check every ancestor directory prefix first (with `is_dir = true`).
+    let mut prefix = String::with_capacity(clean.len());
+    for (idx, seg) in segs.iter().enumerate() {
+        if idx > 0 {
+            prefix.push('/');
+        }
+        prefix.push_str(seg);
+        let is_dir = idx + 1 < segs.len();
+        if is_dir && eval_gitignore_rules(&prefix, rules, true) {
+            return true;
+        }
+    }
+
+    eval_gitignore_rules(&clean, rules, false)
+}
+
+fn eval_gitignore_rules(subject: &str, rules: &[String], is_dir: bool) -> bool {
     let mut ignored = false;
     for raw in rules {
         let trimmed = raw.trim();
@@ -398,7 +424,7 @@ pub fn is_gitignored(rel_path: &str, rules: &[String]) -> bool {
         } else {
             (false, trimmed)
         };
-        if matches_gitignore_pattern(&clean, pat_raw) {
+        if matches_gitignore_pattern(subject, pat_raw, is_dir) {
             ignored = !negated;
         }
     }
@@ -418,9 +444,12 @@ fn normalize_gitignore_subject(raw: &str) -> String {
     }
 }
 
-fn matches_gitignore_pattern(rel_path: &str, raw_pat: &str) -> bool {
+fn matches_gitignore_pattern(subject: &str, raw_pat: &str, is_dir: bool) -> bool {
     let pat_fwd = raw_pat.replace('\\', "/");
     let dir_only = pat_fwd.ends_with('/');
+    if dir_only && !is_dir {
+        return false;
+    }
     let mut pat = pat_fwd.trim_end_matches('/').to_string();
     let anchored = pat.starts_with('/');
     if anchored {
@@ -434,23 +463,10 @@ fn matches_gitignore_pattern(rel_path: &str, raw_pat: &str) -> bool {
         pat = pat.to_lowercase();
     }
 
-    let has_slash = pat.contains('/');
-    if dir_only {
-        if anchored || has_slash {
-            let prefix_pat = format!("{pat}/**");
-            glob_match_path(&prefix_pat, rel_path) || glob_match_path(&pat, rel_path)
-        } else {
-            // Unanchored dir rule matches any ancestor directory segment in `rel_path`.
-            let segs: Vec<&str> = rel_path.split('/').collect();
-            segs.iter()
-                .enumerate()
-                .any(|(idx, seg)| idx + 1 < segs.len() && glob_match_segment(&pat, seg))
-                || glob_match_segment(&pat, segs.last().copied().unwrap_or(""))
-        }
-    } else if anchored || has_slash {
-        glob_match_path(&pat, rel_path)
+    if anchored || pat.contains('/') {
+        glob_match_path(&pat, subject)
     } else {
-        let base = rel_path.rsplit('/').next().unwrap_or(rel_path);
+        let base = subject.rsplit('/').next().unwrap_or(subject);
         glob_match_segment(&pat, base)
     }
 }
@@ -542,7 +558,6 @@ pub fn git_dirty_files(repo_root: &Path) -> io::Result<Vec<GitDirtyEntry>> {
         for (kind, rel_path) in parse_porcelain_v2_record(&rec, &mut parts) {
             if rel_path.is_empty()
                 || rel_path.ends_with('/')
-                || repo_root.join(&rel_path).is_dir()
                 || is_sensitive_path(&rel_path)
                 || is_ignored_dir_path(&rel_path)
                 || is_cwignored(&rel_path, &cwignore)
@@ -637,6 +652,132 @@ pub fn read_head_baseline_filtered(
             stderr.trim()
         )))
     }
+}
+
+/// Reads `HEAD` blobs (with working-tree filters applied) for a batch of relative paths using a single
+/// `git cat-file --batch --filters` invocation, falling back per-path for special filenames or errors.
+pub fn read_head_baselines_batch(
+    repo_root: &Path,
+    rel_paths: &[String],
+) -> io::Result<HashMap<String, Option<Vec<u8>>>> {
+    let mut results = HashMap::with_capacity(rel_paths.len());
+    if rel_paths.is_empty() {
+        return Ok(results);
+    }
+
+    let mut batch_paths = Vec::with_capacity(rel_paths.len());
+    for rel in rel_paths {
+        let git_rel = rel.replace('\\', "/");
+        if git_rel.contains('\n') || git_rel.contains('\r') || git_rel.is_empty() {
+            results.insert(
+                rel.clone(),
+                read_head_baseline_filtered(repo_root, &git_rel).unwrap_or(None),
+            );
+        } else if !results.contains_key(rel) {
+            results.insert(rel.clone(), None);
+            batch_paths.push(rel.clone());
+        }
+    }
+
+    if batch_paths.is_empty() {
+        return Ok(results);
+    }
+
+    let mut child = match Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["cat-file", "--batch", "--filters"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => {
+            for rel in batch_paths {
+                results.insert(
+                    rel.clone(),
+                    read_head_baseline_filtered(repo_root, &rel).unwrap_or(None),
+                );
+            }
+            return Ok(results);
+        }
+    };
+
+    let mut stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let specs: Vec<String> = batch_paths
+        .iter()
+        .map(|rel| format!("HEAD:{}\n", rel.replace('\\', "/")))
+        .collect();
+
+    let parse_ok = std::thread::scope(|s| -> bool {
+        let writer = s.spawn(move || {
+            if let Some(mut sin) = stdin.take() {
+                for spec in &specs {
+                    if sin.write_all(spec.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+                let _ = sin.flush();
+            }
+        });
+
+        let mut parsed_count = 0usize;
+        if let Some(sout) = stdout {
+            let mut reader = BufReader::new(sout);
+            let mut header = String::new();
+            for rel in &batch_paths {
+                header.clear();
+                let Ok(n) = reader.read_line(&mut header) else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                let trimmed = header.trim_end_matches(['\r', '\n']);
+                if trimmed.ends_with(" missing") || trimmed.ends_with(" ambiguous") {
+                    results.insert(rel.clone(), None);
+                    parsed_count += 1;
+                    continue;
+                }
+                let mut parts = trimmed.split_whitespace();
+                let (_oid, kind, size_str) = (parts.next(), parts.next(), parts.next());
+                let (Some(kind), Some(Ok(size))) = (kind, size_str.map(str::parse::<usize>)) else {
+                    break;
+                };
+                let mut payload = vec![0u8; size];
+                if reader.read_exact(&mut payload).is_err() {
+                    break;
+                }
+                let mut lf = [0u8; 1];
+                let _ = reader.read_exact(&mut lf);
+                if kind == "blob" {
+                    results.insert(rel.clone(), Some(payload));
+                } else {
+                    results.insert(rel.clone(), None);
+                }
+                parsed_count += 1;
+            }
+        }
+        let _ = writer.join();
+        parsed_count == batch_paths.len()
+    });
+
+    let status_ok = child.wait().map(|st| st.success()).unwrap_or(false);
+    if !parse_ok || !status_ok {
+        for rel in batch_paths {
+            if results.get(&rel).is_none_or(Option::is_none) {
+                results.insert(
+                    rel.clone(),
+                    read_head_baseline_filtered(repo_root, &rel).unwrap_or(None),
+                );
+            }
+        }
+    }
+
+    Ok(results)
 }
 
 /// Strips ANSI CSI and OSC escape sequences from terminal output.

@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
 
@@ -6,13 +7,13 @@ use similar::{ChangeTag, TextDiff};
 
 use crate::cas::{is_ignored_dir_path, is_sensitive_path, CasStore};
 use crate::db::{
-    allocate_seq_in_tx, normalize_rel_path, record_file_revision, with_immediate_tx,
-    NewFileRevision, RecordedRevision,
+    allocate_seq_in_tx, normalize_rel_path, record_file_revision, record_file_revision_in_tx,
+    with_immediate_tx, NewFileRevision, RecordedRevision,
 };
 use crate::extractor::{extract_errors, extract_mentioned_paths, format_extracted_errors};
 use crate::git::{
     head_tail_excerpt, is_cwignored, read_cwignore, read_head_baseline_filtered,
-    resolve_safe_workspace_rel_path, strip_ansi,
+    read_head_baselines_batch, resolve_safe_workspace_rel_path, strip_ansi,
 };
 use crate::redactor::SecretRedactor;
 
@@ -877,6 +878,200 @@ pub fn capture_file_revision_with_kind(
     record_file_revision(conn, &rev)
         .map(Some)
         .map_err(|e| io::Error::other(e.to_string()))
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchFileItem {
+    pub rel_path: String,
+    pub now_ms: i64,
+}
+
+struct PreparedBatchEntry {
+    norm_path: String,
+    now_ms: i64,
+    prev_blob_hash: Option<String>,
+    new_blob_hash: Option<String>,
+    lines_added: i64,
+    lines_removed: i64,
+    event_kind: &'static str,
+}
+
+/// Captures a batch of file changes using cached `.cwignore`, one batched `git cat-file --batch --filters`
+/// call for any files lacking prior recorded history, and ONE `BEGIN IMMEDIATE` SQLite transaction.
+#[allow(clippy::too_many_arguments)]
+pub fn capture_file_revisions_batch(
+    conn: &mut Connection,
+    cas: &CasStore,
+    workspace_id: i64,
+    workspace_root: &Path,
+    source: &str,
+    items: &[BatchFileItem],
+    cwignore: &[String],
+) -> io::Result<Vec<(String, RecordedRevision)>> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Keep latest timestamp per unique normalized path while preserving order.
+    let mut dedup_map: BTreeMap<String, i64> = BTreeMap::new();
+    for item in items {
+        let Some(norm_path) = resolve_safe_workspace_rel_path(workspace_root, &item.rel_path) else {
+            continue;
+        };
+        if is_sensitive_path(&norm_path)
+            || is_ignored_dir_path(&norm_path)
+            || is_cwignored(&norm_path, cwignore)
+        {
+            continue;
+        }
+        let disk_path = workspace_root.join(&norm_path);
+        if disk_path.is_dir() {
+            continue;
+        }
+        dedup_map.insert(norm_path, item.now_ms);
+    }
+
+    if dedup_map.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Stage 1: Read disk contents & store new blobs in CAS outside any DB write lock.
+    struct StagedBatchFile {
+        norm_path: String,
+        now_ms: i64,
+        new_bytes: Option<Vec<u8>>,
+        new_blob_hash: Option<String>,
+    }
+    let mut staged: Vec<StagedBatchFile> = Vec::with_capacity(dedup_map.len());
+    for (norm_path, now_ms) in dedup_map {
+        let disk_path = workspace_root.join(&norm_path);
+        let new_bytes = match crate::cas::read_file_with_retry(&disk_path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => continue,
+        };
+        let new_blob_hash = match &new_bytes {
+            Some(bytes) => cas.put_bytes(&norm_path, bytes)?,
+            None => None,
+        };
+        staged.push(StagedBatchFile {
+            norm_path,
+            now_ms,
+            new_bytes,
+            new_blob_hash,
+        });
+    }
+
+    if staged.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Stage 2: Query latest recorded hash per path; identify paths needing HEAD baseline.
+    let mut prev_hashes: HashMap<String, Option<String>> = HashMap::with_capacity(staged.len());
+    let mut need_head: Vec<String> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT new_blob_hash FROM file_revisions
+                 WHERE workspace_id = ?1 AND rel_path = ?2
+                 ORDER BY id DESC LIMIT 1",
+            )
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        for item in &staged {
+            let last_recorded: Option<Option<String>> = stmt
+                .query_row(params![workspace_id, &item.norm_path], |r| r.get(0))
+                .optional()
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            match last_recorded {
+                Some(h) => {
+                    prev_hashes.insert(item.norm_path.clone(), h);
+                }
+                None => {
+                    need_head.push(item.norm_path.clone());
+                }
+            }
+        }
+    }
+
+    if !need_head.is_empty() {
+        if let Ok(head_map) = read_head_baselines_batch(workspace_root, &need_head) {
+            for (norm_path, maybe_bytes) in head_map {
+                let h = match maybe_bytes {
+                    Some(bytes) => cas.put_bytes(&norm_path, &bytes).ok().flatten(),
+                    None => None,
+                };
+                prev_hashes.insert(norm_path, h);
+            }
+        }
+    }
+
+    // Stage 3: Compute deltas and filter unchanged/binary-only rows outside the DB lock.
+    let mut ready: Vec<PreparedBatchEntry> = Vec::with_capacity(staged.len());
+    for item in staged {
+        let StagedBatchFile {
+            norm_path,
+            now_ms,
+            new_bytes,
+            new_blob_hash,
+        } = item;
+        let prev_blob_hash = prev_hashes.remove(&norm_path).flatten();
+        if prev_blob_hash == new_blob_hash {
+            continue;
+        }
+        if new_bytes.is_some() && new_blob_hash.is_none() && prev_blob_hash.is_none() {
+            continue;
+        }
+        let prev_bytes = match &prev_blob_hash {
+            Some(h) => cas.get_bytes(h).unwrap_or(None),
+            None => None,
+        };
+        let (lines_added, lines_removed) =
+            count_line_delta(prev_bytes.as_deref(), new_bytes.as_deref());
+        let event_kind = if prev_blob_hash.is_none() && new_blob_hash.is_some() {
+            "create"
+        } else if prev_blob_hash.is_some() && new_blob_hash.is_none() {
+            "delete"
+        } else {
+            "edit"
+        };
+        ready.push(PreparedBatchEntry {
+            norm_path,
+            now_ms,
+            prev_blob_hash,
+            new_blob_hash,
+            lines_added,
+            lines_removed,
+            event_kind,
+        });
+    }
+
+    if ready.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Stage 4: Insert the entire batch atomically inside ONE BEGIN IMMEDIATE transaction.
+    with_immediate_tx(conn, |tx| {
+        let mut recorded = Vec::with_capacity(ready.len());
+        for entry in &ready {
+            let rev = NewFileRevision {
+                workspace_id,
+                session_id: None,
+                source,
+                agent_session_id: None,
+                rel_path: &entry.norm_path,
+                prev_blob_hash: entry.prev_blob_hash.as_deref(),
+                new_blob_hash: entry.new_blob_hash.as_deref(),
+                lines_added: entry.lines_added,
+                lines_removed: entry.lines_removed,
+                event_kind: entry.event_kind,
+                created_at: entry.now_ms,
+            };
+            let res = record_file_revision_in_tx(tx, &rev)?;
+            recorded.push((entry.norm_path.clone(), res));
+        }
+        Ok::<_, rusqlite::Error>(recorded)
+    })
+    .map_err(|e| io::Error::other(e.to_string()))
 }
 
 /// Reconciles offline working-tree edits, deletions, and reverts against the last recorded

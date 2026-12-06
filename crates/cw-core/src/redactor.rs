@@ -119,6 +119,14 @@ fn provider_token_rules() -> Vec<SecretRule> {
             AllowlistMode::StrictPlaceholderOnly,
         ),
         SecretRule::new(
+            "pem-private-key-tail",
+            &["private key-----"],
+            r"(?m)^(?:[A-Za-z0-9+/=]{16,}\r?\n)+-----END [A-Z0-9 ]*PRIVATE KEY-----",
+            0,
+            None,
+            AllowlistMode::StrictPlaceholderOnly,
+        ),
+        SecretRule::new(
             "aws-access-key-id",
             &["a3t", "akia", "asia", "agpa", "aida", "aroa", "aipa", "anpa", "anva"],
             r"\b((?:A3T[A-Z0-9]|AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[A-Z0-9]{16})\b",

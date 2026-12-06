@@ -4,7 +4,8 @@ use std::process::Command;
 
 use cw_core::cas::CasStore;
 use cw_core::checkpoint::{
-    create_checkpoint, list_checkpoints, rollback_checkpoint, RollbackOptions,
+    create_checkpoint, delete_checkpoint, list_checkpoints, rollback_checkpoint, CheckpointManifest,
+    RollbackOptions,
 };
 use cw_core::config::CwConfig;
 use cw_core::db::{init_db, open_db, register_workspace};
@@ -13,8 +14,10 @@ use cw_core::git::{
     is_gitignored, normalize_path, read_gitignore_rules, read_head_baseline_filtered,
 };
 use cw_core::graph::{
-    capture_file_revision, reconcile_workspace_offline_changes, record_command_run, NewCommandRun,
+    capture_file_revision, capture_file_revisions_batch, reconcile_workspace_offline_changes,
+    record_command_run, BatchFileItem, NewCommandRun,
 };
+use cw_core::redactor::SecretRedactor;
 use tempfile::TempDir;
 
 fn init_temp_git_repo(root: &Path) {
@@ -329,6 +332,26 @@ fn c2_new_untracked_directory_and_rename_checkpoint_rollback_and_reconcile() {
     let cp = create_checkpoint(&mut conn, &cas, ws_id, repo.path(), "cp-dir", now_ms).unwrap();
     assert!(cp.file_count >= 2, "expected nd/x.txt and renamed files in manifest");
 
+    // Verify rename captured BOTH the renamed path and the original path as deleted.
+    let manifest_bytes = cas.get_bytes(&cp.manifest_hash).unwrap().unwrap();
+    let manifest: CheckpointManifest = serde_json::from_slice(&manifest_bytes).unwrap();
+    assert!(
+        manifest
+            .entries
+            .iter()
+            .any(|e| e.rel_path == "src/extra_renamed.rs" && e.kind != "deleted"),
+        "expected src/extra_renamed.rs in manifest entries: {:?}",
+        manifest.entries
+    );
+    assert!(
+        manifest
+            .entries
+            .iter()
+            .any(|e| e.rel_path == "src/extra.rs" && e.kind == "deleted"),
+        "expected deleted orig_path src/extra.rs in manifest entries: {:?}",
+        manifest.entries
+    );
+
     // Reconcile must also handle new untracked directories without AccessDenied.
     let rec_count =
         reconcile_workspace_offline_changes(&mut conn, &cas, ws_id, repo.path(), now_ms + 500)
@@ -428,13 +451,26 @@ fn i8_i9_i10_gc_fail_closed_dedup_mtime_and_protected_quota() {
         "quota sweep must not evict revisions when all space is protected by checkpoints"
     );
 
-    // I8: corrupt/missing checkpoint manifest fails closed in GC without deleting CAS blobs.
+    // N3 + I8: live corrupt/missing checkpoint manifest preserves CAS blobs fail-closed
+    // without crashing GC, and recovers cleanly via deletion or retention expiration.
     cas.delete_blob(&cp.manifest_hash).unwrap();
-    let err = run_gc_with_grace(&mut conn, &cas, &cfg, now_ms + 2000, 0).unwrap_err();
-    assert!(
-        err.to_string().contains("missing from CAS"),
-        "expected fail-closed GC error, got: {err}"
-    );
+    let gc_corrupt = run_gc_with_grace(&mut conn, &cas, &cfg, now_ms + 2000, 0).unwrap();
+    assert_eq!(gc_corrupt.corrupt_checkpoints, 1);
+    assert_eq!(gc_corrupt.deleted_blobs, 0);
+
+    // Deleting the corrupt checkpoint manually via `delete_checkpoint` unblocks GC immediately.
+    let deleted = delete_checkpoint(&mut conn, ws_id, &cp.id.to_string()).unwrap();
+    assert_eq!(deleted.id, cp.id);
+    let gc_unblocked = run_gc_with_grace(&mut conn, &cas, &cfg, now_ms + 3000, 0).unwrap();
+    assert_eq!(gc_unblocked.corrupt_checkpoints, 0);
+
+    // Expired corrupt checkpoints also self-heal during retention instead of wedging GC forever.
+    fs::write(repo.path().join("src/lib.rs"), "pub fn expired_corrupt() {}\r\n").unwrap();
+    let cp_exp = create_checkpoint(&mut conn, &cas, ws_id, repo.path(), "exp-corrupt", now_ms).unwrap();
+    cas.delete_blob(&cp_exp.manifest_hash).unwrap();
+    let gc_after_retention =
+        run_gc_with_grace(&mut conn, &cas, &cfg, now_ms + 31 * 86_400_000, 0).unwrap();
+    assert_eq!(gc_after_retention.corrupt_checkpoints, 0);
 }
 
 #[test]
@@ -506,4 +542,115 @@ fn s2_s3_gitignore_linear_time_and_command_output_redacted_before_excerpt() {
         !excerpt.contains("sk-ant-api03-") && !excerpt.contains("9xK2mP7qL4vN8wR1"),
         "secret straddling 16 KB truncation cut leaked into output_excerpt"
     );
+}
+
+#[test]
+fn n8_gitignore_directory_without_slash_and_parent_exclusion() {
+    let repo = TempDir::new().unwrap();
+    init_temp_git_repo(repo.path());
+
+    fs::write(
+        repo.path().join(".gitignore"),
+        "gencode\n!gencode/z.txt\ngencode_glob/*\n!gencode_glob/keep.txt\ndist/\n/root_only.txt\nsrc/**/gen/*.rs\n",
+    )
+    .unwrap();
+    let rules = read_gitignore_rules(repo.path());
+
+    // Parent directory excluded without trailing `/`: cannot be re-included by `!gencode/z.txt`.
+    assert!(is_gitignored("gencode/z.txt", &rules));
+    assert!(is_gitignored("gencode/sub/a.rs", &rules));
+
+    // Sibling glob excluding children (`dir/*`) allows `!dir/keep.txt` re-inclusion.
+    assert!(is_gitignored("gencode_glob/drop.txt", &rules));
+    assert!(!is_gitignored("gencode_glob/keep.txt", &rules));
+
+    // Directory-only rule (`dist/`) ignores files under `dist/` but not a root file named `dist`.
+    assert!(is_gitignored("dist/app.js", &rules));
+    assert!(!is_gitignored("dist", &rules));
+
+    // Anchored root rule and `**` glob.
+    assert!(is_gitignored("root_only.txt", &rules));
+    assert!(!is_gitignored("sub/root_only.txt", &rules));
+    assert!(is_gitignored("src/a/b/gen/mod.rs", &rules));
+}
+
+#[test]
+fn n5_batch_capture_and_s3_pem_tail_and_rollback_safety_refusal() {
+    let data = TempDir::new().unwrap();
+    let repo = TempDir::new().unwrap();
+    init_temp_git_repo(repo.path());
+
+    let db_path = data.path().join("graph.db");
+    let mut conn = open_db(&db_path).unwrap();
+    init_db(&mut conn).unwrap();
+    let cas = CasStore::new(data.path().join("objects"), 2 * 1024 * 1024);
+    let norm_root = normalize_path(repo.path()).unwrap();
+    let now_ms: i64 = 1_780_000_000_000;
+    let ws_id = register_workspace(&mut conn, &norm_root, Some("main"), now_ms).unwrap();
+
+    // N5: capture_file_revisions_batch handles tracked HEAD baseline + untracked file in 1 tx.
+    fs::write(repo.path().join("src/lib.rs"), "pub fn init() -> i32 { 42 }\r\n").unwrap();
+    fs::write(repo.path().join("src/batch_new.rs"), "pub fn b() -> i32 { 1 }\n").unwrap();
+    let batch_res = capture_file_revisions_batch(
+        &mut conn,
+        &cas,
+        ws_id,
+        repo.path(),
+        "daemon",
+        &[
+            BatchFileItem {
+                rel_path: "src/lib.rs".to_string(),
+                now_ms,
+            },
+            BatchFileItem {
+                rel_path: "src/batch_new.rs".to_string(),
+                now_ms: now_ms + 5,
+            },
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(batch_res.len(), 2);
+
+    // S3 Low: truncated PEM tail missing BEGIN header must still be redacted.
+    let pem_tail = "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo=\nMDEyMzQ1Njc4OUFCQ0RFRkdISUpLTE1O\n-----END RSA PRIVATE KEY-----";
+    let redacted = SecretRedactor::global().redact(pem_tail);
+    assert!(redacted.redactions >= 1);
+    assert!(!redacted.text.contains("-----END RSA PRIVATE KEY-----"));
+
+    // C1 safety refusal: checkpoint saves text `asset.dat`, then user replaces `asset.dat` with binary.
+    // Safety backup skips dirty binary file that rollback would overwrite, so rollback blocks unless `force`.
+    fs::write(repo.path().join("asset.dat"), "text version\n").unwrap();
+    let _cp_txt = create_checkpoint(&mut conn, &cas, ws_id, repo.path(), "cp-txt", now_ms + 10).unwrap();
+    fs::write(repo.path().join("asset.dat"), b"\x00\x01\x02BINARY-ASSET").unwrap();
+
+    let blocked = rollback_checkpoint(
+        &mut conn,
+        &cas,
+        ws_id,
+        repo.path(),
+        Some("cp-txt"),
+        &RollbackOptions {
+            dry_run: false,
+            force: false,
+            create_safety_checkpoint: true,
+        },
+        now_ms + 20,
+    );
+    assert!(blocked.is_err(), "rollback must refuse clobbering unbacked dirty binary file");
+    let forced = rollback_checkpoint(
+        &mut conn,
+        &cas,
+        ws_id,
+        repo.path(),
+        Some("cp-txt"),
+        &RollbackOptions {
+            dry_run: false,
+            force: true,
+            create_safety_checkpoint: true,
+        },
+        now_ms + 30,
+    )
+    .unwrap();
+    assert!(forced.restored_files.contains(&"asset.dat".to_string()));
 }

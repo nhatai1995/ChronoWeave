@@ -18,6 +18,9 @@ use crate::git::{
 };
 use crate::graph::capture_file_revision_with_kind;
 
+pub const MAX_CHECKPOINT_ENTRIES: usize = 2_000;
+pub const MAX_CHECKPOINT_TOTAL_BYTES: u64 = 100 * 1024 * 1024;
+
 static CP_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +52,7 @@ pub struct CreateCheckpointReport {
     pub manifest_hash: String,
     pub file_count: usize,
     pub skipped_files: usize,
+    pub cap_exceeded: bool,
     pub created_at: i64,
 }
 
@@ -99,8 +103,18 @@ pub fn create_checkpoint(
 
     let mut entries_map: BTreeMap<String, CheckpointEntry> = BTreeMap::new();
     let mut skipped_files = 0usize;
+    let mut captured_entries = 0usize;
+    let mut captured_bytes = 0u64;
+    let mut cap_exceeded = false;
 
     for item in dirty {
+        if is_sensitive_path(&item.rel_path)
+            || is_ignored_dir_path(&item.rel_path)
+            || is_cwignored(&item.rel_path, &cwignore)
+            || is_gitignored(&item.rel_path, &gitignore)
+        {
+            continue;
+        }
         let Some(norm) = resolve_safe_workspace_rel_path(workspace_root, &item.rel_path) else {
             continue;
         };
@@ -118,22 +132,10 @@ pub fn create_checkpoint(
         }
 
         match read_file_with_retry(&disk_path) {
-            Ok(bytes) => match cas.put_bytes(&norm, &bytes)? {
-                Some(hash) => {
-                    let kind = match item.kind {
-                        DirtyKind::Added | DirtyKind::Untracked => "added",
-                        DirtyKind::Modified | DirtyKind::Deleted => "modified",
-                    };
-                    entries_map.insert(
-                        norm.clone(),
-                        CheckpointEntry {
-                            rel_path: norm,
-                            blob_hash: Some(hash),
-                            kind: kind.to_string(),
-                        },
-                    );
-                }
-                None => {
+            Ok(bytes) => {
+                let next_bytes = captured_bytes.saturating_add(bytes.len() as u64);
+                if captured_entries >= MAX_CHECKPOINT_ENTRIES || next_bytes > MAX_CHECKPOINT_TOTAL_BYTES {
+                    cap_exceeded = true;
                     skipped_files += 1;
                     entries_map.insert(
                         norm.clone(),
@@ -143,8 +145,38 @@ pub fn create_checkpoint(
                             kind: "skipped".to_string(),
                         },
                     );
+                    continue;
                 }
-            },
+                match cas.put_bytes(&norm, &bytes)? {
+                    Some(hash) => {
+                        captured_entries += 1;
+                        captured_bytes = next_bytes;
+                        let kind = match item.kind {
+                            DirtyKind::Added | DirtyKind::Untracked => "added",
+                            DirtyKind::Modified | DirtyKind::Deleted => "modified",
+                        };
+                        entries_map.insert(
+                            norm.clone(),
+                            CheckpointEntry {
+                                rel_path: norm,
+                                blob_hash: Some(hash),
+                                kind: kind.to_string(),
+                            },
+                        );
+                    }
+                    None => {
+                        skipped_files += 1;
+                        entries_map.insert(
+                            norm.clone(),
+                            CheckpointEntry {
+                                rel_path: norm,
+                                blob_hash: None,
+                                kind: "skipped".to_string(),
+                            },
+                        );
+                    }
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 entries_map.insert(
                     norm.clone(),
@@ -197,8 +229,32 @@ pub fn create_checkpoint(
         manifest_hash,
         file_count,
         skipped_files,
+        cap_exceeded,
         created_at: now_ms,
     })
+}
+
+/// Deletes a checkpoint row (`id` or `label`) from `checkpoints`. Its referenced CAS blobs become
+/// eligible for future GC sweeps if no longer referenced elsewhere.
+pub fn delete_checkpoint(
+    conn: &mut Connection,
+    workspace_id: i64,
+    target: &str,
+) -> io::Result<CheckpointSummary> {
+    let cp = resolve_checkpoint_target(conn, workspace_id, Some(target))
+        .map_err(|e| io::Error::other(e.to_string()))?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("checkpoint `{target}` not found")))?;
+
+    with_immediate_tx(conn, |tx| {
+        tx.execute(
+            "DELETE FROM checkpoints WHERE workspace_id = ?1 AND id = ?2",
+            params![workspace_id, cp.id],
+        )?;
+        Ok::<_, rusqlite::Error>(())
+    })
+    .map_err(|e| io::Error::other(e.to_string()))?;
+
+    Ok(cp)
 }
 
 /// Lists checkpoints for `workspace_id`, newest first.
@@ -226,13 +282,20 @@ pub fn list_checkpoints(
     rows.collect()
 }
 
-/// Returns all CAS hashes referenced by live checkpoints (fail-closed: aborts with `Err`
-/// if any checkpoint manifest cannot be read or parsed so GC never sweeps protected blobs).
-pub fn collect_checkpoint_protected_hashes(
+#[derive(Debug, Clone, Default)]
+pub struct ProtectedCheckpoints {
+    pub hashes: HashSet<String>,
+    pub corrupt_ids: Vec<i64>,
+}
+
+/// Collects all CAS hashes protected by readable live checkpoints and records any missing/corrupt
+/// checkpoint IDs without aborting, so GC can clean expired corrupt checkpoints safely and protect
+/// valid blobs.
+pub fn inspect_checkpoint_protected_hashes(
     conn: &Connection,
     cas: &CasStore,
-) -> io::Result<HashSet<String>> {
-    let mut protected = HashSet::new();
+) -> io::Result<ProtectedCheckpoints> {
+    let mut out = ProtectedCheckpoints::default();
     let mut stmt = conn
         .prepare("SELECT id, manifest_hash FROM checkpoints")
         .map_err(|e| io::Error::other(e.to_string()))?;
@@ -242,26 +305,38 @@ pub fn collect_checkpoint_protected_hashes(
 
     for row_res in rows {
         let (cp_id, mhash) = row_res.map_err(|e| io::Error::other(e.to_string()))?;
-        protected.insert(mhash.clone());
-        let bytes = cas.get_bytes(&mhash)?.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("checkpoint #{cp_id} manifest `{mhash}` missing from CAS"),
-            )
-        })?;
-        let manifest: CheckpointManifest = serde_json::from_slice(&bytes).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("corrupt manifest `{mhash}` for checkpoint #{cp_id}: {e}"),
-            )
-        })?;
+        out.hashes.insert(mhash.clone());
+        let Some(bytes) = cas.get_bytes(&mhash)? else {
+            out.corrupt_ids.push(cp_id);
+            continue;
+        };
+        let Ok(manifest) = serde_json::from_slice::<CheckpointManifest>(&bytes) else {
+            out.corrupt_ids.push(cp_id);
+            continue;
+        };
         for entry in manifest.entries {
             if let Some(bh) = entry.blob_hash {
-                protected.insert(bh);
+                out.hashes.insert(bh);
             }
         }
     }
-    Ok(protected)
+    Ok(out)
+}
+
+/// Returns all CAS hashes referenced by live checkpoints (fail-closed: aborts with `Err`
+/// if any checkpoint manifest cannot be read or parsed).
+pub fn collect_checkpoint_protected_hashes(
+    conn: &Connection,
+    cas: &CasStore,
+) -> io::Result<HashSet<String>> {
+    let state = inspect_checkpoint_protected_hashes(conn, cas)?;
+    if let Some(first_id) = state.corrupt_ids.first() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("corrupt or missing manifest for checkpoint #{first_id}"),
+        ));
+    }
+    Ok(state.hashes)
 }
 
 /// Restores working-tree files from a recorded checkpoint (`id`, `label`, or latest if `None`).

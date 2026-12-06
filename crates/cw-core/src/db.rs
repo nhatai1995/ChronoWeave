@@ -345,34 +345,40 @@ pub fn register_workspace(
     })
 }
 
+/// Records a file revision inside an already-open `BEGIN IMMEDIATE` transaction.
+pub fn record_file_revision_in_tx(
+    tx: &Transaction<'_>,
+    rev: &NewFileRevision<'_>,
+) -> rusqlite::Result<RecordedRevision> {
+    let norm_path = normalize_rel_path(rev.rel_path);
+    let seq = allocate_seq_in_tx(tx)?;
+    let new_id = insert_revision_row(tx, rev, &norm_path, seq)?;
+
+    let reverted_ids = if let Some(new_hash) = rev.new_blob_hash {
+        mark_reverted_chain(tx, rev, &norm_path, new_id, new_hash)?
+    } else {
+        Vec::new()
+    };
+
+    tx.execute(
+        "INSERT INTO memory_fts (workspace_id, entity_type, entity_id, content)
+         VALUES (?1, 'file_rev', ?2, ?3)",
+        params![rev.workspace_id, new_id, &norm_path],
+    )?;
+
+    Ok(RecordedRevision {
+        id: new_id,
+        seq,
+        reverted_ids,
+    })
+}
+
 /// Records a file revision with normalized `rel_path`, detects `REVERTED`, and indexes in `memory_fts`.
 pub fn record_file_revision(
     conn: &mut Connection,
     rev: &NewFileRevision<'_>,
 ) -> rusqlite::Result<RecordedRevision> {
-    let norm_path = normalize_rel_path(rev.rel_path);
-    with_immediate_tx(conn, |tx| {
-        let seq = allocate_seq_in_tx(tx)?;
-        let new_id = insert_revision_row(tx, rev, &norm_path, seq)?;
-
-        let reverted_ids = if let Some(new_hash) = rev.new_blob_hash {
-            mark_reverted_chain(tx, rev, &norm_path, new_id, new_hash)?
-        } else {
-            Vec::new()
-        };
-
-        tx.execute(
-            "INSERT INTO memory_fts (workspace_id, entity_type, entity_id, content)
-             VALUES (?1, 'file_rev', ?2, ?3)",
-            params![rev.workspace_id, new_id, &norm_path],
-        )?;
-
-        Ok(RecordedRevision {
-            id: new_id,
-            seq,
-            reverted_ids,
-        })
-    })
+    with_immediate_tx(conn, |tx| record_file_revision_in_tx(tx, rev))
 }
 
 fn insert_revision_row(
