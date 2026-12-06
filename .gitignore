@@ -1,0 +1,7 @@
+/target
+*.db
+*.db-wal
+*.db-shm
+.claude/settings.local.json
+.agents/hooks.json
+fixtures/hook_probes/

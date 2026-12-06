@@ -1,0 +1,12 @@
+[package]
+name = "cw-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "chronoweave-daemon"
+path = "src/main.rs"
+
+[dependencies]
+cw-core = { path = "../cw-core" }

@@ -1,0 +1,7 @@
+task_id,run_no,group,client,solved,tool_calls_to_locate,input_tokens,notes
+T1,1,C,claude-code,,,,
+T1,1,D,claude-code,,,,
+T1,2,C,claude-code,,,,
+T1,2,D,claude-code,,,,
+T1,3,C,claude-code,,,,
+T1,3,D,claude-code,,,,
