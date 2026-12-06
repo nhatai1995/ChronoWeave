@@ -498,7 +498,11 @@ async fn r1_r3_r7_stop_during_reconcile_singleton_and_second_daemon_exit() {
     ));
 
     let mut all_done = false;
-    for _ in 0..120 {
+    for _ in 0..300 {
+        if d_handle2.is_finished() {
+            let res = d_handle2.await.expect("daemon 2 panicked");
+            panic!("daemon 2 exited early before finishing reconcile: {res:?}");
+        }
         let conn = open_db(&db_path).unwrap();
         let cnt: i64 = conn
             .query_row(

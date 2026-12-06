@@ -77,6 +77,7 @@ pub async fn run_daemon_with_shutdown(
     gc_tick.tick().await;
 
     let mut pipe_err: Option<io::Error> = None;
+    let mut pipe_finished = false;
 
     loop {
         tokio::select! {
@@ -87,6 +88,7 @@ pub async fn run_daemon_with_shutdown(
                 }
             }
             pipe_res = &mut pipe_handle => {
+                pipe_finished = true;
                 match pipe_res {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
@@ -125,7 +127,9 @@ pub async fn run_daemon_with_shutdown(
     }
 
     let _ = shutdown_tx.send(true);
-    let _ = (&mut pipe_handle).await;
+    if !pipe_finished {
+        let _ = (&mut pipe_handle).await;
+    }
 
     writer.shutdown().await;
     info!(pipe = %pipe_path, "chronoweave-daemon stopped cleanly");

@@ -252,11 +252,17 @@ fn cli_claude_hook_lifecycle_run_forget_and_install_e2e() {
     assert!(run_cw(repo, data_dir, &["resume"], None).status.success());
 
     // 7. cw run -- exit 0 and non-zero propagation
+    #[cfg(windows)]
     let run_ok = run_cw(repo, data_dir, &["run", "--", "cmd", "/c", "echo", "cw_run_ok"], None);
+    #[cfg(not(windows))]
+    let run_ok = run_cw(repo, data_dir, &["run", "--", "sh", "-c", "echo cw_run_ok"], None);
     assert!(run_ok.status.success());
     assert!(String::from_utf8_lossy(&run_ok.stdout).contains("cw_run_ok"));
 
+    #[cfg(windows)]
     let run_fail = run_cw(repo, data_dir, &["run", "--", "cmd", "/c", "exit", "7"], None);
+    #[cfg(not(windows))]
+    let run_fail = run_cw(repo, data_dir, &["run", "--", "sh", "-c", "exit 7"], None);
     assert_eq!(run_fail.status.code(), Some(7));
 
     // 8. cw forget --path and --last 15m
