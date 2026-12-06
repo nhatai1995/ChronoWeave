@@ -355,48 +355,52 @@ __cw_now_ms() {{
   esac
 }}
 __cw_hist_cmd() {{
-  local _raw _parsed
+  local _raw _parsed _lead
   _raw=$(LC_ALL=C HISTTIMEFORMAT='' builtin history 1 2>/dev/null || true)
-  _parsed="${{_raw#"${{_raw%%[![:space:]]*}}"}}"
+  _lead="${{_raw%%[![:space:]]*}}"
+  _parsed="${{_raw#$_lead}}"
   while [[ "$_parsed" == [0-9]* ]]; do _parsed="${{_parsed#[0-9]}}"; done
-  _parsed="${{_parsed#\*}}"
-  _parsed="${{_parsed#"${{_parsed%%[![:space:]]*}}"}}"
+  case "$_parsed" in '*'*) _parsed="${{_parsed#?}}" ;; esac
+  _lead="${{_parsed%%[![:space:]]*}}"
+  _parsed="${{_parsed#$_lead}}"
   if [ -n "$_parsed" ]; then
     if [ "$_raw" != "${{__cw_last_hist_raw:-}}" ]; then
       __cw_last_hist_raw="$_raw"
-      printf '%s' "$_parsed"
+      __cw_cmd="$_parsed"
       return 0
     fi
     case "$_parsed" in
       "$BASH_COMMAND"|"$BASH_COMMAND "[!a-zA-Z0-9_]*|"$BASH_COMMAND;"*|"$BASH_COMMAND|"*)
-        printf '%s' "$_parsed"
+        __cw_cmd="$_parsed"
         return 0
         ;;
     esac
   fi
-  printf '%s' "$BASH_COMMAND"
+  __cw_cmd="$BASH_COMMAND"
 }}
+__cw_ready=
 __cw_preexec() {{
-  [ -n "${{__cw_in_prompt:-}}" ] && return 0
+  [ -n "${{__cw_ready:-}}" ] || return 0
   case "$BASH_COMMAND" in
     __cw_precmd*|__cw_prompt_done*|*__CW_BIN*|*CW_EMIT_COMMAND*) return 0 ;;
   esac
   if [ -z "${{__cw_cmd_active:-}}" ]; then
+    __cw_ready=
     __cw_cmd_active=1
-    __cw_cmd="$(__cw_hist_cmd)"
+    __cw_hist_cmd
     __cw_started_ms="$(__cw_now_ms)"
-    (CW_EMIT_COMMAND="$__cw_cmd" "$__CW_BIN" daemon emit --event start --source bash --cwd "$PWD" --session "bash-$$" >/dev/null 2>&1 &)
+    (CW_EMIT_COMMAND="$__cw_cmd" "$__CW_BIN" daemon emit --event start --source bash --cwd "$PWD" --session "bash-$$" </dev/null >/dev/null 2>&1 &)
   fi
 }}
 __cw_precmd() {{
   local __cw_ec=$?
-  __cw_in_prompt=1
+  __cw_ready=
   if [ -n "${{__cw_cmd_active:-}}" ] && [ -n "${{__cw_cmd:-}}" ]; then
     local __cw_now
     __cw_now="$(__cw_now_ms)"
     local __cw_dur=$((__cw_now - ${{__cw_started_ms:-__cw_now}}))
     if [ "$__cw_dur" -lt 0 ] 2>/dev/null; then __cw_dur=0; fi
-    (CW_EMIT_COMMAND="$__cw_cmd" "$__CW_BIN" daemon emit --event end --source bash --cwd "$PWD" --session "bash-$$" --exit-code "$__cw_ec" --duration-ms "$__cw_dur" >/dev/null 2>&1 &)
+    (CW_EMIT_COMMAND="$__cw_cmd" "$__CW_BIN" daemon emit --event end --source bash --cwd "$PWD" --session "bash-$$" --exit-code "$__cw_ec" --duration-ms "$__cw_dur" </dev/null >/dev/null 2>&1 &)
   fi
   __cw_cmd_active=
   __cw_cmd=
@@ -404,17 +408,19 @@ __cw_precmd() {{
 }}
 __cw_prompt_done() {{
   local __cw_ec=$?
-  __cw_in_prompt=
+  __cw_ready=1
   return $__cw_ec
 }}
 if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null || true)" == "declare -a"* ]]; then
   __cw_new_pc=(__cw_precmd)
-  for __cw_item in "${{PROMPT_COMMAND[@]+"${{PROMPT_COMMAND[@]}}"}}"; do
-    case "$__cw_item" in
-      __cw_precmd|__cw_prompt_done|"") continue ;;
-    esac
-    __cw_new_pc+=("$__cw_item")
-  done
+  if [ "${{#PROMPT_COMMAND[@]}}" -gt 0 ]; then
+    for __cw_item in "${{PROMPT_COMMAND[@]}}"; do
+      case "$__cw_item" in
+        __cw_precmd|__cw_prompt_done|"") continue ;;
+      esac
+      __cw_new_pc+=("$__cw_item")
+    done
+  fi
   __cw_new_pc+=(__cw_prompt_done)
   PROMPT_COMMAND=("${{__cw_new_pc[@]}}")
   unset __cw_new_pc __cw_item
@@ -433,28 +439,31 @@ else
   fi
   unset __cw_pc_clean
 fi
-__cw_chain_debug_trap() {{
-  local _tp
-  _tp=$(trap -p DEBUG 2>/dev/null || true)
-  case "$_tp" in
-    *__cw_preexec*) return 0 ;;
-    "") trap '__cw_preexec' DEBUG; return 0 ;;
-  esac
-  _tp="${{_tp#trap -- }}"
-  _tp="${{_tp% DEBUG}}"
-  if [[ "$_tp" == \'*\' ]]; then
-    _tp="${{_tp#\'}}"
-    _tp="${{_tp%\'}}"
-    _tp="${{_tp//\'\\\'\'/\'}}"
-  fi
-  if [ -n "$_tp" ]; then
-    trap "${{_tp}}"$'\n'"__cw_preexec" DEBUG
-  else
-    trap '__cw_preexec' DEBUG
-  fi
-}}
-__cw_chain_debug_trap
-unset -f __cw_chain_debug_trap
+__cw_tp=$(trap -p DEBUG 2>/dev/null || true)
+case "$__cw_tp" in
+  *__cw_preexec*) ;;
+  "") trap '__cw_preexec' DEBUG ;;
+  *)
+    __cw_tp="${{__cw_tp#trap -- }}"
+    __cw_tp="${{__cw_tp% DEBUG}}"
+    __cw_sq="'"
+    __cw_esc="'\\''"
+    case "$__cw_tp" in
+      "$__cw_sq"*"$__cw_sq")
+        __cw_tp="${{__cw_tp#"$__cw_sq"}}"
+        __cw_tp="${{__cw_tp%"$__cw_sq"}}"
+        __cw_tp="${{__cw_tp//"$__cw_esc"/$__cw_sq}}"
+        ;;
+    esac
+    if [ -n "$__cw_tp" ]; then
+      trap "${{__cw_tp}}"$'\n'"__cw_preexec" DEBUG
+    else
+      trap '__cw_preexec' DEBUG
+    fi
+    unset __cw_sq __cw_esc
+    ;;
+esac
+unset __cw_tp
 {PS_MARKER_END}
 "##
             )
@@ -476,7 +485,7 @@ __cw_now_ms() {{
 __cw_preexec() {{
   __cw_cmd="$1"
   __cw_started_ms="$(__cw_now_ms)"
-  (CW_EMIT_COMMAND="$__cw_cmd" "$__CW_BIN" daemon emit --event start --source zsh --cwd "$PWD" --session "zsh-$$" >/dev/null 2>&1 &!)
+  (CW_EMIT_COMMAND="$__cw_cmd" "$__CW_BIN" daemon emit --event start --source zsh --cwd "$PWD" --session "zsh-$$" </dev/null >/dev/null 2>&1 &!)
 }}
 __cw_precmd() {{
   local __cw_ec=$?
@@ -485,7 +494,7 @@ __cw_precmd() {{
     __cw_now="$(__cw_now_ms)"
     local __cw_dur=$((__cw_now - ${{__cw_started_ms:-__cw_now}}))
     (( __cw_dur < 0 )) && __cw_dur=0
-    (CW_EMIT_COMMAND="$__cw_cmd" "$__CW_BIN" daemon emit --event end --source zsh --cwd "$PWD" --session "zsh-$$" --exit-code "$__cw_ec" --duration-ms "$__cw_dur" >/dev/null 2>&1 &!)
+    (CW_EMIT_COMMAND="$__cw_cmd" "$__CW_BIN" daemon emit --event end --source zsh --cwd "$PWD" --session "zsh-$$" --exit-code "$__cw_ec" --duration-ms "$__cw_dur" </dev/null >/dev/null 2>&1 &!)
   fi
   __cw_cmd=""
   return $__cw_ec
@@ -508,7 +517,7 @@ set -g __cw_bin {quoted}
 function __cw_preexec --on-event fish_preexec
     set -l __cw_cmd "$argv[1]"
     if test -n "$__cw_cmd"
-        env CW_EMIT_COMMAND="$__cw_cmd" $__cw_bin daemon emit --event start --source fish --cwd "$PWD" --session "fish-$fish_pid" >/dev/null 2>&1 &
+        env CW_EMIT_COMMAND="$__cw_cmd" $__cw_bin daemon emit --event start --source fish --cwd "$PWD" --session "fish-$fish_pid" </dev/null >/dev/null 2>&1 &
         disown 2>/dev/null
     end
 end
@@ -520,7 +529,7 @@ function __cw_postexec --on-event fish_postexec
         if set -q CMD_DURATION
             set __cw_dur $CMD_DURATION
         end
-        env CW_EMIT_COMMAND="$__cw_cmd" $__cw_bin daemon emit --event end --source fish --cwd "$PWD" --session "fish-$fish_pid" --exit-code "$__cw_ec" --duration-ms "$__cw_dur" >/dev/null 2>&1 &
+        env CW_EMIT_COMMAND="$__cw_cmd" $__cw_bin daemon emit --event end --source fish --cwd "$PWD" --session "fish-$fish_pid" --exit-code "$__cw_ec" --duration-ms "$__cw_dur" </dev/null >/dev/null 2>&1 &
         disown 2>/dev/null
     end
     return $__cw_ec
@@ -575,11 +584,6 @@ mod unix_shell_tests {
                 "false\n",
                 "echo a >/dev/null && echo b >/dev/null\n",
                 "true | false\n",
-                "if [ \"${{BASH_VERSINFO[0]:-0}}\" -ge 5 ]; then\n",
-                "  PROMPT_COMMAND=(_other_hook)\n",
-                "  . {rc}\n",
-                "  echo arr_ok >/dev/null\n",
-                "fi\n",
                 "exit\n"
             ),
             dbg = super::posix_single_quote(&dbg_path.to_string_lossy()),
@@ -600,10 +604,10 @@ mod unix_shell_tests {
             .write_all(script.as_bytes())
             .unwrap();
         let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
         assert!(
             out.status.success(),
-            "bash exited non-zero: stderr={}",
-            String::from_utf8_lossy(&out.stderr)
+            "bash exited non-zero: stderr={stderr}"
         );
         // Wait briefly for detached background emits to flush to emit.log.
         for _ in 0..20 {
@@ -622,28 +626,91 @@ mod unix_shell_tests {
         );
         assert!(
             log.contains("CMD=[false]") && log.contains("--exit-code 1"),
-            "expected false with exit-code 1: {log}"
+            "expected false with exit-code 1: {log}\nstderr={stderr}"
         );
         assert!(
             log.contains("CMD=[echo a >/dev/null && echo b >/dev/null]"),
-            "I1: expected full compound command line: {log}"
+            "I1: expected full compound command line: {log}\nstderr={stderr}"
         );
         assert!(
             log.contains("CMD=[true | false]"),
-            "I1: expected full pipeline command: {log}"
+            "I1: expected full pipeline command: {log}\nstderr={stderr}"
         );
-        if log.contains("arr_ok") {
-            assert!(
-                log.contains("CMD=[echo arr_ok >/dev/null]"),
-                "C1 array PROMPT_COMMAND failed: {log}"
-            );
-        }
 
         let dbg = fs::read_to_string(&dbg_path).unwrap_or_default();
         assert!(
-            dbg.contains("USER_DBG="),
-            "I2: pre-existing DEBUG trap was overwritten: {dbg}"
+            dbg.contains("USER_DBG=false"),
+            "I2: pre-existing DEBUG trap was overwritten or stopped firing after sourcing: {dbg}\nstderr={stderr}"
         );
+
+        // Bash 5.1+ also supports array PROMPT_COMMAND; verify in a separate session so
+        // commands execute at top level rather than inside an `if ... fi` compound block.
+        let ver_out = Command::new("bash")
+            .args([
+                "--noprofile",
+                "--norc",
+                "-c",
+                "printf '%s.%s' \"${BASH_VERSINFO[0]:-0}\" \"${BASH_VERSINFO[1]:-0}\"",
+            ])
+            .output()
+            .expect("check bash version");
+        let ver_str = String::from_utf8_lossy(&ver_out.stdout);
+        let mut parts = ver_str.trim().split('.');
+        let major: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let minor: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        if major > 5 || (major == 5 && minor >= 1) {
+            let arr_log_path = tmp.path().join("emit_arr.log");
+            let arr_cw = make_fake_cw_script(tmp.path(), &arr_log_path);
+            let arr_snippet = build_unix_snippet(UnixShell::Bash, &arr_cw.to_string_lossy());
+            let arr_rc_path = tmp.path().join("cw_bash_arr.sh");
+            fs::write(&arr_rc_path, arr_snippet).unwrap();
+            let arr_script = format!(
+                concat!(
+                    "set -o history\n",
+                    "_other_hook() {{ true; }}\n",
+                    "PROMPT_COMMAND=(_other_hook)\n",
+                    ". {rc}\n",
+                    "echo arr_ok >/dev/null\n",
+                    "exit\n"
+                ),
+                rc = super::posix_single_quote(&arr_rc_path.to_string_lossy()),
+            );
+            let mut arr_child = Command::new("bash")
+                .args(["--noprofile", "--norc", "-i"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn bash for array PROMPT_COMMAND");
+            arr_child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(arr_script.as_bytes())
+                .unwrap();
+            let arr_out = arr_child.wait_with_output().unwrap();
+            assert!(
+                arr_out.status.success(),
+                "array bash exited non-zero: stderr={}",
+                String::from_utf8_lossy(&arr_out.stderr)
+            );
+            for _ in 0..20 {
+                let alog = fs::read_to_string(&arr_log_path).unwrap_or_default();
+                if alog.contains("CMD=[echo arr_ok >/dev/null]") && alog.contains("--event end") {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let alog = fs::read_to_string(&arr_log_path).unwrap_or_default();
+            assert!(
+                !alog.contains("CMD=[_other_hook]"),
+                "C1 array PROMPT_COMMAND hook was falsely logged: {alog}"
+            );
+            assert!(
+                alog.contains("CMD=[echo arr_ok >/dev/null]"),
+                "C1 array PROMPT_COMMAND failed: {alog}"
+            );
+        }
     }
 
     #[test]
