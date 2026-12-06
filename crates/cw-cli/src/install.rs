@@ -317,6 +317,14 @@ fn is_chronoweave_hook(hook_val: &Value) -> bool {
 }
 
 pub(crate) fn write_atomic_with_backup(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    if target.exists() {
+        if let Ok(existing) = fs::read(target) {
+            if existing == bytes {
+                return Ok(());
+            }
+        }
+    }
+
     let parent = target
         .parent()
         .ok_or_else(|| format!("invalid target path: {}", target.display()))?;
@@ -331,7 +339,9 @@ pub(crate) fn write_atomic_with_backup(target: &Path, bytes: &[u8]) -> Result<()
                 .unwrap_or("settings.json")
         );
         let bak_path = parent.join(bak_name);
-        fs::copy(target, &bak_path).map_err(|e| format!("backup failed: {e}"))?;
+        if !bak_path.exists() {
+            fs::copy(target, &bak_path).map_err(|e| format!("backup failed: {e}"))?;
+        }
     }
 
     let tmp_path = parent.join(format!(".cw-tmp-{}", std::process::id()));

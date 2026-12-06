@@ -1,17 +1,20 @@
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cw_core::cas::CasStore;
 use cw_core::config::{data_dir, CliOverrides, CwConfig};
-use cw_core::db::{init_db, normalize_rel_path, open_db_with_timeout};
+use cw_core::db::{init_db, normalize_rel_path, open_db_readonly, open_db_with_timeout};
 use cw_core::git::{
-    current_branch, find_git_root, git_dirty_files, normalize_path, DirtyKind,
+    current_branch, find_git_root, git_dirty_files, normalize_path,
+    resolve_safe_workspace_rel_path, DirtyKind,
 };
 use cw_core::graph::{capture_file_revision, find_workspace, WorkspaceInfo};
 use rusqlite::Connection;
+
+const HOOK_BUSY_TIMEOUT_CAP_MS: u64 = 200;
 
 pub struct WorkspaceCtx {
     pub data_dir: PathBuf,
@@ -65,6 +68,49 @@ pub fn open_workspace_ctx(
     })
 }
 
+/// Fast hook-oriented DB opener:
+/// - Never creates `graph.db` if not initialized (`Ok(None)`).
+/// - Uses short bounded `busy_timeout` (<= 200 ms) to prevent multi-second hangs (`C1`).
+/// - Opens strictly `READ_ONLY` when `readonly == true`.
+pub fn open_workspace_ctx_hook(
+    start: Option<&Path>,
+    overrides: &CliOverrides,
+    readonly: bool,
+) -> Result<Option<WorkspaceCtx>, String> {
+    let dir = data_dir().map_err(|e| format!("data_dir error: {e}"))?;
+    let db_path = dir.join("graph.db");
+    if !db_path.exists() {
+        return Ok(None);
+    }
+
+    let cfg = CwConfig::load_default(overrides).map_err(|e| format!("config error: {e}"))?;
+    let workspace_root =
+        resolve_workspace_root(start).map_err(|e| format!("workspace path error: {e}"))?;
+    let norm_root =
+        normalize_path(&workspace_root).map_err(|e| format!("normalize workspace error: {e}"))?;
+
+    let timeout_ms = cfg.busy_timeout_ms.min(HOOK_BUSY_TIMEOUT_CAP_MS);
+    let conn = if readonly {
+        open_db_readonly(&db_path, timeout_ms).map_err(|e| format!("open db readonly: {e}"))?
+    } else {
+        let mut c = open_db_with_timeout(&db_path, timeout_ms)
+            .map_err(|e| format!("open db error: {e}"))?;
+        init_db(&mut c).map_err(|e| format!("init db error: {e}"))?;
+        c
+    };
+
+    let cas = CasStore::new(dir.join("objects"), cfg.max_file_bytes);
+
+    Ok(Some(WorkspaceCtx {
+        data_dir: dir,
+        cfg,
+        workspace_root,
+        norm_root,
+        conn,
+        cas,
+    }))
+}
+
 pub fn require_registered_workspace(ctx: &WorkspaceCtx) -> Result<WorkspaceInfo, String> {
     find_workspace(&ctx.conn, &ctx.norm_root)
         .map_err(|e| format!("db lookup error: {e}"))?
@@ -87,99 +133,10 @@ pub fn refresh_branch_if_present(ctx: &mut WorkspaceCtx, ws_id: i64) -> Option<S
     branch
 }
 
-/// Validates that `raw_path` resolves strictly inside `workspace_root` and returns a normalized
-/// workspace-relative path, rejecting path traversal outside the workspace.
+/// Validates that `raw_path` resolves strictly inside `workspace_root` using hardened
+/// component-wise Unicode containment (rejecting symlinks, junctions, ADS, 8.3 escapes).
 pub fn safe_rel_path(workspace_root: &Path, raw_path: &str) -> Option<String> {
-    let trimmed = raw_path.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    let norm_ws = normalize_path(workspace_root).ok()?;
-    let candidate = Path::new(trimmed);
-
-    if candidate.is_absolute() {
-        let resolved = resolve_existing_or_lexical(candidate)?;
-        let resolved_norm = normalize_lexical_path(&resolved);
-        let ws_prefix = format!("{}/", norm_ws.replace('\\', "/").trim_end_matches('/'));
-        let res_fwd = resolved_norm.replace('\\', "/");
-        let rel = if cfg!(windows) {
-            let low_res = res_fwd.to_ascii_lowercase();
-            let low_ws = ws_prefix.to_ascii_lowercase();
-            if low_res.starts_with(&low_ws) {
-                &res_fwd[low_ws.len()..]
-            } else {
-                return None;
-            }
-        } else {
-            res_fwd.strip_prefix(&ws_prefix)?
-        };
-        let norm = normalize_rel_path(rel);
-        if norm.is_empty() {
-            None
-        } else {
-            Some(norm)
-        }
-    } else {
-        let mut depth: i32 = 0;
-        for comp in candidate.components() {
-            match comp {
-                Component::ParentDir => {
-                    depth -= 1;
-                    if depth < 0 {
-                        return None;
-                    }
-                }
-                Component::Normal(_) => depth += 1,
-                Component::CurDir => {}
-                Component::RootDir | Component::Prefix(_) => return None,
-            }
-        }
-        let joined = workspace_root.join(candidate);
-        if joined.exists() {
-            let canon = normalize_path(&joined).ok()?;
-            let ws_slash = norm_ws.replace('\\', "/");
-            let c_slash = canon.replace('\\', "/");
-            if !c_slash.starts_with(&format!("{}/", ws_slash.trim_end_matches('/'))) {
-                return None;
-            }
-        }
-        let norm = normalize_rel_path(trimmed);
-        if norm.is_empty() {
-            None
-        } else {
-            Some(norm)
-        }
-    }
-}
-
-fn resolve_existing_or_lexical(path: &Path) -> Option<PathBuf> {
-    if path.exists() {
-        return dunce::canonicalize(path).ok();
-    }
-    let parent = path.parent()?;
-    let name = path.file_name()?;
-    if parent.exists() {
-        let canon_parent = dunce::canonicalize(parent).ok()?;
-        return Some(canon_parent.join(name));
-    }
-    Some(path.to_path_buf())
-}
-
-fn normalize_lexical_path(path: &Path) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => parts.push(p.as_os_str().to_string_lossy().into_owned()),
-            Component::RootDir => {}
-            Component::CurDir => {}
-            Component::ParentDir => {
-                let _ = parts.pop();
-            }
-            Component::Normal(n) => parts.push(n.to_string_lossy().into_owned()),
-        }
-    }
-    parts.join("/")
+    resolve_safe_workspace_rel_path(workspace_root, raw_path)
 }
 
 pub fn file_mtime_and_size(path: &Path) -> Option<(i64, u64)> {

@@ -81,8 +81,16 @@ fn mcp_install_supports_generic_dry_run_and_idempotent_claude_code_merge() {
     .unwrap();
 
     assert!(run_cw(repo, data_dir, &["mcp", "install", "--client", "claude-code"]).status.success());
-    assert!(repo.join(".mcp.json.bak").exists());
+    let bak_path = repo.join(".mcp.json.bak");
+    assert!(bak_path.exists());
+    let orig_bak = fs::read_to_string(&bak_path).unwrap();
+
+    // Modify .mcp.json and re-install: original .bak must NOT be overwritten (M4)
+    let mut tmp_val: Value = serde_json::from_str(&fs::read_to_string(&mcp_json).unwrap()).unwrap();
+    tmp_val["extraNote"] = json!("user-edit");
+    fs::write(&mcp_json, serde_json::to_string_pretty(&tmp_val).unwrap()).unwrap();
     assert!(run_cw(repo, data_dir, &["mcp", "install", "--client", "claude-code"]).status.success());
+    assert_eq!(fs::read_to_string(&bak_path).unwrap(), orig_bak);
 
     let merged: Value = serde_json::from_str(&fs::read_to_string(&mcp_json).unwrap()).unwrap();
     assert_eq!(merged["mcpServers"]["other-mcp"]["command"], "npx");

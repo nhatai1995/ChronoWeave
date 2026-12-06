@@ -280,4 +280,88 @@ fn antigravity_fail_open_transcript_fallback_and_installer_e2e() {
     let after_val: Value = serde_json::from_str(&after_str).unwrap();
     assert!(after_val.get("my-lint").is_some());
     assert!(after_val.get("chronoweave").is_none());
+
+    // 4. H3: 12 concurrent PreToolUse calls preserve all 12 state files (zero lost calls)
+    let handles: Vec<_> = (0..12)
+        .map(|i| {
+            let agents_dir = agents_cwd.clone();
+            let ddir = data_dir.to_path_buf();
+            let target_file = lib_file.clone();
+            let ws_str = repo.to_string_lossy().into_owned();
+            std::thread::spawn(move || {
+                let p = json!({
+                    "cwd": ws_str,
+                    "workspacePaths": [ws_str],
+                    "conversationId": "conv-parallel",
+                    "hookEventName": "PreToolUse",
+                    "stepIdx": i + 1,
+                    "toolCall": {
+                        "id": format!("call_par_{i}"),
+                        "name": "edit_file",
+                        "args": { "Path": target_file.to_string_lossy() }
+                    }
+                })
+                .to_string();
+                let out = run_cw(
+                    &agents_dir,
+                    &ddir,
+                    &["hook", "antigravity", "PreToolUse"],
+                    Some(&p),
+                );
+                assert!(out.status.success());
+                assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), r#"{"decision":"allow"}"#);
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let state_files: Vec<_> = fs::read_dir(data_dir.join("state"))
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("agy_conv-parallel__call_par_")
+        })
+        .collect();
+    assert_eq!(state_files.len(), 12, "all 12 parallel pending calls must persist");
+
+    // 5. H2: Unicode workspace with uppercase 'Đ' records Edit revisions cleanly
+    let uni_tmp = TempDir::new().unwrap();
+    let uni_repo = uni_tmp.path().join("DựÁn_ĐốngĐa");
+    init_temp_git_repo(&uni_repo);
+    assert!(run_cw(&uni_repo, data_dir, &["init"], None).status.success());
+    let uni_file = uni_repo.join("src/lib.rs");
+    let uni_pre = json!({
+        "cwd": uni_repo.to_string_lossy(),
+        "workspacePaths": [uni_repo.to_string_lossy()],
+        "conversationId": "conv-uni",
+        "hookEventName": "PreToolUse",
+        "toolCall": {
+            "id": "call_uni_1",
+            "name": "edit_file",
+            "args": { "Path": uni_file.to_string_lossy() }
+        }
+    })
+    .to_string();
+    assert!(run_cw(&uni_repo.join(".agents"), data_dir, &["hook", "antigravity", "PreToolUse"], Some(&uni_pre)).status.success());
+    fs::write(&uni_file, "pub fn add(a: i32, b: i32) -> i32 { a + b + 1 }\n").unwrap();
+    let uni_stop = json!({
+        "cwd": uni_repo.to_string_lossy(),
+        "workspacePaths": [uni_repo.to_string_lossy()],
+        "conversationId": "conv-uni",
+        "hookEventName": "Stop"
+    })
+    .to_string();
+    assert!(run_cw(&uni_repo.join(".agents"), data_dir, &["hook", "antigravity", "Stop"], Some(&uni_stop)).status.success());
+    let conn = Connection::open(data_dir.join("graph.db")).unwrap();
+    let uni_revs: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM file_revisions r JOIN workspaces w ON w.id = r.workspace_id WHERE w.root_path LIKE '%đốngđa%' OR w.root_path LIKE '%ĐốngĐa%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(uni_revs, 1, "Unicode workspace edit must be recorded");
 }

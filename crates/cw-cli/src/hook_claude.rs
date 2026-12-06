@@ -1,23 +1,27 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
 use cw_core::compiler::{compile_capsule, CompileOptions};
 use cw_core::config::CliOverrides;
 use cw_core::db::normalize_rel_path;
 use cw_core::graph::{
-    capture_file_revision, find_workspace, record_command_run, save_handoff, upsert_session,
-    workspace_stats, NewCommandRun,
+    capture_file_revision, find_workspace, record_command_run, record_command_run_with_status,
+    save_handoff, upsert_session, workspace_stats, NewCommandRun,
 };
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::common::{
-    capture_dirty_delta, log_hook_error, now_ms, open_workspace_ctx, refresh_branch_if_present,
-    safe_rel_path, snapshot_dirty_map, WorkspaceCtx,
+    capture_dirty_delta, log_hook_error, now_ms, open_workspace_ctx_hook,
+    refresh_branch_if_present, safe_rel_path, snapshot_dirty_map, WorkspaceCtx,
 };
+
+const MAX_TRANSCRIPT_SCAN_BYTES: usize = 512 * 1024;
+const MAX_TRANSCRIPT_LINE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -39,9 +43,15 @@ pub fn run_hook(event: &str, overrides: &CliOverrides) {
     let mut raw = String::new();
     let _ = std::io::stdin().read_to_string(&mut raw);
 
-    let result = run_hook_inner(&ev, &raw, overrides);
-    if let Err(err) = result {
-        log_hook_error(None, &format!("claude-code:{ev}"), &err);
+    let caught = panic::catch_unwind(AssertUnwindSafe(|| run_hook_inner(&ev, &raw, overrides)));
+    match caught {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            log_hook_error(None, &format!("claude-code:{ev}"), &err);
+        }
+        Err(_) => {
+            log_hook_error(None, &format!("claude-code:{ev}"), "hook panicked (fail-open)");
+        }
     }
 
     if ev != "SessionStart" {
@@ -62,7 +72,11 @@ fn run_hook_inner(event: &str, raw_stdin: &str, overrides: &CliOverrides) -> Res
         .map(PathBuf::from)
         .filter(|p| p.exists());
 
-    let mut ctx = open_workspace_ctx(cwd_path.as_deref(), overrides)?;
+    // C1/H1: SessionStart and PreToolUse never acquire a DB write lock.
+    let readonly = matches!(event, "SessionStart" | "PreToolUse");
+    let Some(mut ctx) = open_workspace_ctx_hook(cwd_path.as_deref(), overrides, readonly)? else {
+        return Ok(());
+    };
     let Some(ws) = find_workspace(&ctx.conn, &ctx.norm_root).map_err(|e| e.to_string())? else {
         return Ok(());
     };
@@ -71,26 +85,22 @@ fn run_hook_inner(event: &str, raw_stdin: &str, overrides: &CliOverrides) -> Res
     }
 
     let ts = now_ms();
-    let branch = refresh_branch_if_present(&mut ctx, ws.id);
-    let agent_sid = payload.get("session_id").and_then(|v| v.as_str());
-    let session_id = upsert_session(
-        &mut ctx.conn,
-        ws.id,
-        Some("claude-code"),
-        agent_sid,
-        branch.as_deref(),
-        ts,
-    )
-    .map_err(|e| e.to_string())?;
-
     match event {
         "SessionStart" => handle_session_start(&ctx, ws.id, ts),
         "PreToolUse" => handle_pre_tool_use(&ctx, &payload, ts),
-        "PostToolUse" => handle_post_tool_use(&mut ctx, ws.id, session_id, agent_sid, &payload, ts),
-        "PostToolUseFailure" => {
-            handle_post_tool_failure(&mut ctx, ws.id, session_id, agent_sid, &payload, ts)
-        }
+        "PostToolUse" => handle_post_tool_use(&mut ctx, ws.id, ws.current_branch.as_deref(), &payload, ts),
+        "PostToolUseFailure" => handle_post_tool_failure(&mut ctx, ws.id, ws.current_branch.as_deref(), &payload, ts),
         "PreCompact" | "Stop" | "SessionEnd" => {
+            let branch = refresh_branch_if_present(&mut ctx, ws.id).or(ws.current_branch);
+            let agent_sid = payload.get("session_id").and_then(|v| v.as_str());
+            let _ = upsert_session(
+                &mut ctx.conn,
+                ws.id,
+                Some("claude-code"),
+                agent_sid,
+                branch.as_deref(),
+                ts,
+            );
             handle_auto_handoff(&mut ctx, ws.id, branch.as_deref(), &payload, ts)
         }
         _ => Ok(()),
@@ -207,8 +217,7 @@ fn handle_pre_tool_use(ctx: &WorkspaceCtx, payload: &Value, ts: i64) -> Result<(
 fn handle_post_tool_use(
     ctx: &mut WorkspaceCtx,
     ws_id: i64,
-    session_id: i64,
-    agent_sid: Option<&str>,
+    branch: Option<&str>,
     payload: &Value,
     ts: i64,
 ) -> Result<(), String> {
@@ -217,10 +226,21 @@ fn handle_post_tool_use(
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let tool_use_id = payload.get("tool_use_id").and_then(|v| v.as_str());
+    let agent_sid = payload.get("session_id").and_then(|v| v.as_str());
     let pre_state = tool_use_id.and_then(|id| take_pre_state(&ctx.data_dir, id));
 
     match tool_name {
         "Edit" | "Write" | "MultiEdit" => {
+            let session_id = upsert_session(
+                &mut ctx.conn,
+                ws_id,
+                Some("claude-code"),
+                agent_sid,
+                branch,
+                ts,
+            )
+            .map_err(|e| e.to_string())?;
+
             let tool_input = payload.get("tool_input").unwrap_or(&Value::Null);
             let (rel_path, prev_hash) = match pre_state {
                 Some(PreToolState::File {
@@ -253,8 +273,21 @@ fn handle_post_tool_use(
             Ok(())
         }
         "Bash" => {
+            let session_id = upsert_session(
+                &mut ctx.conn,
+                ws_id,
+                Some("claude-code"),
+                agent_sid,
+                branch,
+                ts,
+            )
+            .map_err(|e| e.to_string())?;
+            let has_pre_state = pre_state.is_some();
             let (cmd, started_at, dirty_before) = extract_bash_pre_info(payload, pre_state, ts);
-            capture_dirty_delta(ctx, ws_id, Some(session_id), agent_sid, &dirty_before, ts);
+            // H5: Only capture dirty delta when we have a pre-command snapshot.
+            if has_pre_state {
+                capture_dirty_delta(ctx, ws_id, Some(session_id), agent_sid, &dirty_before, ts);
+            }
             let output = collect_tool_response_output(payload);
             let duration_ms = payload
                 .get("duration_ms")
@@ -287,8 +320,7 @@ fn handle_post_tool_use(
 fn handle_post_tool_failure(
     ctx: &mut WorkspaceCtx,
     ws_id: i64,
-    session_id: i64,
-    agent_sid: Option<&str>,
+    branch: Option<&str>,
     payload: &Value,
     ts: i64,
 ) -> Result<(), String> {
@@ -299,13 +331,34 @@ fn handle_post_tool_failure(
     if tool_name != "Bash" {
         return Ok(());
     }
+    let agent_sid = payload.get("session_id").and_then(|v| v.as_str());
+    let session_id = upsert_session(
+        &mut ctx.conn,
+        ws_id,
+        Some("claude-code"),
+        agent_sid,
+        branch,
+        ts,
+    )
+    .map_err(|e| e.to_string())?;
+
     let tool_use_id = payload.get("tool_use_id").and_then(|v| v.as_str());
     let pre_state = tool_use_id.and_then(|id| take_pre_state(&ctx.data_dir, id));
+    let has_pre_state = pre_state.is_some();
 
     let (cmd, started_at, dirty_before) = extract_bash_pre_info(payload, pre_state, ts);
-    capture_dirty_delta(ctx, ws_id, Some(session_id), agent_sid, &dirty_before, ts);
+    if has_pre_state {
+        capture_dirty_delta(ctx, ws_id, Some(session_id), agent_sid, &dirty_before, ts);
+    }
 
     let err_str = payload.get("error").and_then(|v| v.as_str()).unwrap_or("");
+    let is_interrupt = payload
+        .get("is_interrupt")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || err_str.starts_with("Command timed out")
+        || err_str.to_ascii_lowercase().contains("interrupted");
+
     let (exit_code, err_body) = parse_claude_failure_error(err_str);
     let resp_out = collect_tool_response_output(payload);
     let combined_out = match (err_body.trim().is_empty(), resp_out.trim().is_empty()) {
@@ -320,43 +373,56 @@ fn handle_post_tool_failure(
         .and_then(|v| v.as_i64())
         .unwrap_or_else(|| ts.saturating_sub(started_at));
 
-    record_command_run(
-        &mut ctx.conn,
-        &NewCommandRun {
-            workspace_id: ws_id,
-            session_id: Some(session_id),
-            source: "claude-code",
-            agent_session_id: agent_sid,
-            shell_session_id: None,
-            command_raw: &cmd,
-            cwd: &ctx.workspace_root.to_string_lossy(),
-            exit_code: Some(exit_code),
-            started_at,
-            ended_at: Some(ts),
-            duration_ms,
-            raw_output: &combined_out,
-        },
-    )
-    .map_err(|e| e.to_string())?;
+    let run = NewCommandRun {
+        workspace_id: ws_id,
+        session_id: Some(session_id),
+        source: "claude-code",
+        agent_session_id: agent_sid,
+        shell_session_id: None,
+        command_raw: &cmd,
+        cwd: &ctx.workspace_root.to_string_lossy(),
+        exit_code: Some(exit_code),
+        started_at,
+        ended_at: Some(ts),
+        duration_ms,
+        raw_output: &combined_out,
+    };
+
+    let status_override = if is_interrupt {
+        Some("interrupted")
+    } else {
+        None
+    };
+    record_command_run_with_status(&mut ctx.conn, &run, status_override)
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
-/// Parses Claude Code `PostToolUseFailure` `error` string, e.g.
-/// `"Exit code 2\n\n\n(Bash returned no output)"` -> `(2, "(Bash returned no output)")`.
+/// Parses Claude Code `PostToolUseFailure` `error` string, stripping the `(Bash returned no output)` placeholder.
 pub fn parse_claude_failure_error(err_str: &str) -> (i32, String) {
     let mut lines = err_str.lines();
-    if let Some(first) = lines.next() {
+    let (code, body_raw) = if let Some(first) = lines.next() {
         let trimmed = first.trim();
         if let Some(rest) = trimmed.strip_prefix("Exit code ") {
             if let Some(num_str) = rest.split_whitespace().next() {
                 if let Ok(code) = num_str.parse::<i32>() {
                     let body = lines.collect::<Vec<_>>().join("\n");
-                    return (code, body.trim_start_matches('\n').to_string());
+                    (code, body.trim_start_matches('\n').to_string())
+                } else {
+                    (1, err_str.to_string())
                 }
+            } else {
+                (1, err_str.to_string())
             }
+        } else {
+            (1, err_str.to_string())
         }
-    }
-    (1, err_str.to_string())
+    } else {
+        (1, String::new())
+    };
+
+    let cleaned = body_raw.replace("(Bash returned no output)", "").trim().to_string();
+    (code, cleaned)
 }
 
 fn handle_auto_handoff(
@@ -427,14 +493,27 @@ fn handle_auto_handoff(
     Ok(())
 }
 
+/// Reads at most 512 KB total and 64 KB per line from transcript JSONL to extract first user prompt (`H4`).
 fn extract_first_user_prompt(transcript_path: &Path) -> Option<String> {
     let file = File::open(transcript_path).ok()?;
-    let reader = BufReader::new(file);
-    for line in reader.lines().take(200) {
-        let Ok(raw) = line else {
+    let mut reader = BufReader::new(file);
+    let mut total_bytes = 0usize;
+    let mut buf = Vec::with_capacity(4096);
+
+    while total_bytes < MAX_TRANSCRIPT_SCAN_BYTES {
+        buf.clear();
+        let n = read_bounded_line(&mut reader, &mut buf, MAX_TRANSCRIPT_LINE_BYTES)?;
+        if n == 0 {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(n);
+        if n > MAX_TRANSCRIPT_LINE_BYTES {
+            continue;
+        }
+        let Ok(raw) = std::str::from_utf8(&buf) else {
             continue;
         };
-        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        let Ok(val) = serde_json::from_str::<Value>(raw) else {
             continue;
         };
         let is_user = val.get("type").and_then(|v| v.as_str()) == Some("user")
@@ -451,13 +530,48 @@ fn extract_first_user_prompt(transcript_path: &Path) -> Option<String> {
             .and_then(|m| m.get("content"))
             .or_else(|| val.get("content"));
         if let Some(text) = extract_text_from_content(content?) {
-            let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let cleaned = strip_user_request_tags(&text);
+            let single_line = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
             if !single_line.is_empty() {
                 return Some(single_line.chars().take(180).collect());
             }
         }
     }
     None
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_line_bytes: usize,
+) -> Option<usize> {
+    let mut read_total = 0usize;
+    loop {
+        let avail = reader.fill_buf().ok()?;
+        if avail.is_empty() {
+            return Some(read_total);
+        }
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if out.len() + take <= max_line_bytes {
+                out.extend_from_slice(&avail[..take]);
+            }
+            reader.consume(take);
+            read_total = read_total.saturating_add(take);
+            return Some(read_total);
+        }
+        let len = avail.len();
+        if out.len() + len <= max_line_bytes {
+            out.extend_from_slice(avail);
+        }
+        reader.consume(len);
+        read_total = read_total.saturating_add(len);
+    }
+}
+
+fn strip_user_request_tags(raw: &str) -> String {
+    raw.replace("<USER_REQUEST>", "")
+        .replace("</USER_REQUEST>", "")
 }
 
 fn extract_text_from_content(content: &Value) -> Option<String> {
@@ -546,7 +660,12 @@ fn save_pre_state(data_dir: &Path, tool_use_id: &str, state: &PreToolState) -> R
         fs::create_dir_all(parent).map_err(|e| format!("create state dir: {e}"))?;
     }
     let json = serde_json::to_string(state).map_err(|e| e.to_string())?;
-    fs::write(&path, json).map_err(|e| format!("write state file: {e}"))
+    let tmp_path = path.with_extension(format!("tmp-{}", std::process::id()));
+    fs::write(&tmp_path, json).map_err(|e| format!("write state tmp: {e}"))?;
+    fs::rename(&tmp_path, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("rename state file: {e}")
+    })
 }
 
 fn take_pre_state(data_dir: &Path, tool_use_id: &str) -> Option<PreToolState> {
@@ -560,9 +679,9 @@ fn prune_old_state_files(state_dir: &Path, now: i64) {
     let Ok(entries) = fs::read_dir(state_dir) else {
         return;
     };
-    let one_hour_ago = std::time::UNIX_EPOCH
-        .checked_add(std::time::Duration::from_millis(now.saturating_sub(3_600_000) as u64));
-    let Some(cutoff) = one_hour_ago else {
+    let Some(cutoff) = std::time::UNIX_EPOCH
+        .checked_add(std::time::Duration::from_millis(now.saturating_sub(3_600_000) as u64))
+    else {
         return;
     };
     for entry in entries.flatten() {

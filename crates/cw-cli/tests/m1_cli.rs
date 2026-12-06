@@ -310,10 +310,15 @@ fn cli_claude_hook_lifecycle_run_forget_and_install_e2e() {
     assert!(dry.status.success());
     assert!(String::from_utf8_lossy(&dry.stdout).contains("hook claude-code SessionStart"));
 
-    // Install twice to test idempotency & .bak
+    // Install twice to test idempotency & .bak preservation (M4)
     assert!(run_cw(repo, data_dir, &["hook", "install", "--client", "claude-code"], None).status.success());
-    assert!(repo.join(".claude/settings.local.json.bak").exists());
+    let bak_path = repo.join(".claude/settings.local.json.bak");
+    assert!(bak_path.exists());
+    let orig_bak = fs::read_to_string(&bak_path).unwrap();
+
+    // Even if settings.local.json changes later, second install must preserve original .bak
     assert!(run_cw(repo, data_dir, &["hook", "install", "--client", "claude-code"], None).status.success());
+    assert_eq!(fs::read_to_string(&bak_path).unwrap(), orig_bak);
 
     let installed_str = fs::read_to_string(&settings_path).unwrap();
     assert!(installed_str.contains("echo custom-user-stop"));
@@ -325,4 +330,52 @@ fn cli_claude_hook_lifecycle_run_forget_and_install_e2e() {
     let after_uninstall = fs::read_to_string(&settings_path).unwrap();
     assert!(after_uninstall.contains("echo custom-user-stop"));
     assert!(!after_uninstall.contains("hook claude-code"));
+
+    // 10. H5 (Post without Pre does not link dirty file as PRODUCED_BY) & H6 (is_interrupt -> interrupted)
+    fs::write(repo.join("src/extra.rs"), "pub fn helper() -> i32 { 999 }\n").unwrap();
+    let orphan_post = json!({
+        "cwd": repo.to_string_lossy(),
+        "session_id": "sess-orphan",
+        "tool_name": "Bash",
+        "tool_use_id": "tu-no-pre",
+        "tool_input": { "command": "echo hi" },
+        "tool_response": { "stdout": "hi", "stderr": "" }
+    })
+    .to_string();
+    assert!(run_cw(repo, data_dir, &["hook", "claude-code", "PostToolUse"], Some(&orphan_post)).status.success());
+    {
+        let conn = Connection::open(data_dir.join("graph.db")).unwrap();
+        let produced_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM causal_links WHERE relation = 'PRODUCED_BY'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(produced_count, 0, "PostToolUse without PreToolUse must not fabricate PRODUCED_BY");
+    }
+
+    let intr_fail = json!({
+        "cwd": repo.to_string_lossy(),
+        "session_id": "sess-intr",
+        "tool_name": "Bash",
+        "tool_use_id": "tu-intr",
+        "is_interrupt": true,
+        "error": "Exit code 2\n\n\n(Bash returned no output)",
+        "tool_input": { "command": "cargo test" }
+    })
+    .to_string();
+    assert!(run_cw(repo, data_dir, &["hook", "claude-code", "PostToolUseFailure"], Some(&intr_fail)).status.success());
+    {
+        let conn = Connection::open(data_dir.join("graph.db")).unwrap();
+        let (st, out_ex): (String, String) = conn
+            .query_row(
+                "SELECT status, output_excerpt FROM command_runs ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(st, "interrupted");
+        assert!(!out_ex.contains("(Bash returned no output)"));
+    }
 }
