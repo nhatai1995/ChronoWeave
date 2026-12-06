@@ -1,9 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use regex::Regex;
 
@@ -669,16 +669,107 @@ pub fn read_head_baseline_filtered(
     }
 }
 
-/// Reads `HEAD` blobs (with `core.autocrlf` or `.gitattributes` filters applied) for a batch of
-/// relative paths using ONE `git ls-tree -r -z HEAD` + ONE `git cat-file --batch` by OID,
-/// preserving exact paths with spaces, mixed case, and Unicode on Windows.
+/// Reads `HEAD` blobs (with `core.autocrlf`, `core.eol`, or `.gitattributes` filters applied) for a
+/// batch of relative paths using cached `HEAD` tree lookups, ONE `git check-attr --stdin -z`, and ONE
+/// `git cat-file --batch` by OID, capping blob allocations by `max_file_bytes`.
 pub fn read_head_baselines_batch(
     repo_root: &Path,
     rel_paths: &[String],
 ) -> io::Result<HashMap<String, Option<Vec<u8>>>> {
-    let mut results = HashMap::with_capacity(rel_paths.len());
-    if rel_paths.is_empty() {
-        return Ok(results);
+    read_head_baselines_batch_capped(repo_root, rel_paths, 2 * 1024 * 1024)
+}
+
+#[derive(Debug, Clone)]
+struct CachedHeadTree {
+    head_oid: String,
+    exact: HashMap<String, String>,
+    folded: HashMap<String, (String, String)>,
+}
+
+const HEAD_TREE_CACHE_CAP: usize = 8;
+
+type HeadTreeCacheEntry = (String, Arc<CachedHeadTree>);
+
+fn head_tree_cache() -> &'static Mutex<VecDeque<HeadTreeCacheEntry>> {
+    static CACHE: OnceLock<Mutex<VecDeque<HeadTreeCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn resolve_head_oid(repo_root: &Path) -> Option<String> {
+    if let Some(git_dir) = resolve_git_dir(repo_root) {
+        if let Ok(raw_head) = fs::read_to_string(git_dir.join("HEAD")) {
+            let trimmed = raw_head.trim();
+            if is_hex_oid(trimmed) {
+                return Some(trimmed.to_ascii_lowercase());
+            }
+            if let Some(rest) = trimmed.strip_prefix("ref:") {
+                let ref_rel = rest.trim();
+                let mut candidates = Vec::with_capacity(2);
+                candidates.push(git_dir.join(ref_rel));
+                if let Ok(common_raw) = fs::read_to_string(git_dir.join("commondir")) {
+                    let c = common_raw.trim();
+                    if !c.is_empty() {
+                        let cp = Path::new(c);
+                        let resolved = if cp.is_absolute() {
+                            cp.to_path_buf()
+                        } else {
+                            git_dir.join(cp)
+                        };
+                        candidates.push(resolved.join(ref_rel));
+                    }
+                }
+                for cand in candidates {
+                    if let Ok(ref_oid) = fs::read_to_string(cand) {
+                        let r_trim = ref_oid.trim();
+                        if is_hex_oid(r_trim) {
+                            return Some(r_trim.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--verify", "-q", "HEAD"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if is_hex_oid(&s) {
+                Some(s.to_ascii_lowercase())
+            } else {
+                None
+            }
+        })
+}
+
+fn is_hex_oid(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn load_head_tree_cached(repo_root: &Path) -> io::Result<Option<Arc<CachedHeadTree>>> {
+    let Some(head_oid) = resolve_head_oid(repo_root) else {
+        return Ok(None);
+    };
+    let repo_key = normalize_path(repo_root)
+        .unwrap_or_else(|_| dunce::simplified(repo_root).to_string_lossy().into_owned());
+
+    if let Ok(mut guard) = head_tree_cache().lock() {
+        if let Some(pos) = guard
+            .iter()
+            .position(|(k, tree)| k == &repo_key && tree.head_oid == head_oid)
+        {
+            let entry = guard.remove(pos).expect("valid index");
+            let cloned = Arc::clone(&entry.1);
+            guard.push_back(entry);
+            return Ok(Some(cloned));
+        }
     }
 
     let ls_out = Command::new("git")
@@ -687,27 +778,14 @@ pub fn read_head_baselines_batch(
         .arg(repo_root)
         .args(["ls-tree", "-r", "-z", "HEAD"])
         .stderr(Stdio::null())
-        .output();
-
-    let Ok(ls_out) = ls_out else {
-        for rel in rel_paths {
-            results.insert(
-                rel.clone(),
-                read_head_baseline_filtered(repo_root, rel).unwrap_or(None),
-            );
-        }
-        return Ok(results);
-    };
+        .output()?;
 
     if !ls_out.status.success() {
-        // Unborn HEAD or non-git tree -> all requested paths have no HEAD baseline.
-        for rel in rel_paths {
-            results.insert(rel.clone(), None);
-        }
-        return Ok(results);
+        return Ok(None);
     }
 
-    let mut head_index: HashMap<String, (String, String)> = HashMap::new();
+    let mut exact: HashMap<String, String> = HashMap::new();
+    let mut folded: HashMap<String, (String, String)> = HashMap::new();
     for raw_rec in ls_out.stdout.split(|&b| b == 0) {
         if raw_rec.is_empty() {
             continue;
@@ -720,19 +798,296 @@ pub fn read_head_baselines_batch(
         let (_mode, kind, oid) = (meta_parts.next(), meta_parts.next(), meta_parts.next());
         if kind == Some("blob") {
             if let Some(oid_str) = oid {
+                exact.insert(git_path.to_string(), oid_str.to_string());
                 let norm = normalize_rel_path(git_path);
-                head_index.insert(norm, (oid_str.to_string(), git_path.to_string()));
+                let git_owned = git_path.to_string();
+                let oid_owned = oid_str.to_string();
+                match folded.get(&norm) {
+                    Some((_, existing_path)) if existing_path.as_str() <= git_owned.as_str() => {}
+                    _ => {
+                        folded.insert(norm, (oid_owned, git_owned));
+                    }
+                }
             }
         }
     }
 
+    let tree = Arc::new(CachedHeadTree {
+        head_oid,
+        exact,
+        folded,
+    });
+
+    if let Ok(mut guard) = head_tree_cache().lock() {
+        guard.retain(|(k, _)| k != &repo_key);
+        if guard.len() >= HEAD_TREE_CACHE_CAP {
+            guard.pop_front();
+        }
+        guard.push_back((repo_key, Arc::clone(&tree)));
+    }
+
+    Ok(Some(tree))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoreAutocrlf {
+    True,
+    Input,
+    False,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoreEol {
+    Crlf,
+    Lf,
+    Native,
+}
+
+impl CoreEol {
+    fn is_crlf(self) -> bool {
+        match self {
+            Self::Crlf => true,
+            Self::Lf => false,
+            Self::Native => cfg!(windows),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathFilterMode {
+    KeepRaw,
+    AutoLfToCrlf,
+    ForceLfToCrlf,
+    FallbackExternalFilter,
+}
+
+fn read_git_eol_config(repo_root: &Path) -> (CoreAutocrlf, CoreEol) {
+    let mut autocrlf = CoreAutocrlf::False;
+    let mut core_eol = CoreEol::Native;
+
+    let Ok(out) = Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["config", "--get-regexp", r"^core\.(autocrlf|eol)$"])
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return (autocrlf, core_eol);
+    };
+
+    if !out.status.success() {
+        return (autocrlf, core_eol);
+    }
+
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let trimmed = line.trim();
+        let Some((key, val)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let val = val.trim();
+        if key.eq_ignore_ascii_case("core.autocrlf") {
+            autocrlf = if val.eq_ignore_ascii_case("true") {
+                CoreAutocrlf::True
+            } else if val.eq_ignore_ascii_case("input") {
+                CoreAutocrlf::Input
+            } else {
+                CoreAutocrlf::False
+            };
+        } else if key.eq_ignore_ascii_case("core.eol") {
+            core_eol = if val.eq_ignore_ascii_case("crlf") {
+                CoreEol::Crlf
+            } else if val.eq_ignore_ascii_case("lf") {
+                CoreEol::Lf
+            } else {
+                CoreEol::Native
+            };
+        }
+    }
+
+    (autocrlf, core_eol)
+}
+
+fn resolve_batch_filter_modes(
+    repo_root: &Path,
+    git_paths: &[String],
+    autocrlf: CoreAutocrlf,
+    core_eol: CoreEol,
+) -> io::Result<HashMap<String, PathFilterMode>> {
+    let mut unique_paths: Vec<&str> = Vec::with_capacity(git_paths.len());
+    let mut seen = std::collections::HashSet::with_capacity(git_paths.len());
+    for p in git_paths {
+        if seen.insert(p.as_str()) {
+            unique_paths.push(p.as_str());
+        }
+    }
+
+    let mut child = Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(repo_root)
+        .args([
+            "check-attr",
+            "--stdin",
+            "-z",
+            "text",
+            "eol",
+            "filter",
+            "ident",
+            "working-tree-encoding",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+
+    let mut stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let mut stdout_bytes = Vec::new();
+    let unique_count = unique_paths.len();
+    let paths_ref = &unique_paths;
+
+    std::thread::scope(|s| {
+        let writer = s.spawn(move || {
+            if let Some(mut sin) = stdin.take() {
+                for p in paths_ref {
+                    if sin.write_all(p.as_bytes()).is_err() || sin.write_all(&[0]).is_err() {
+                        break;
+                    }
+                }
+                let _ = sin.flush();
+            }
+        });
+
+        if let Some(mut sout) = stdout {
+            let _ = sout.read_to_end(&mut stdout_bytes);
+        }
+        let _ = writer.join();
+    });
+
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(io::Error::other("git check-attr --stdin -z failed"));
+    }
+
+    #[derive(Default)]
+    struct AttrState {
+        text: String,
+        eol: String,
+        filter: String,
+        ident: String,
+        encoding: String,
+    }
+
+    let mut states: HashMap<String, AttrState> = HashMap::with_capacity(unique_count);
+    let mut fields = stdout_bytes.split(|&b| b == 0);
+    while let (Some(p_raw), Some(a_raw), Some(v_raw)) =
+        (fields.next(), fields.next(), fields.next())
+    {
+        if p_raw.is_empty() {
+            continue;
+        }
+        let path = String::from_utf8_lossy(p_raw).into_owned();
+        let attr = String::from_utf8_lossy(a_raw);
+        let val = String::from_utf8_lossy(v_raw).into_owned();
+        let entry = states.entry(path).or_default();
+        match attr.as_ref() {
+            "text" => entry.text = val,
+            "eol" => entry.eol = val,
+            "filter" => entry.filter = val,
+            "ident" => entry.ident = val,
+            "working-tree-encoding" => entry.encoding = val,
+            _ => {}
+        }
+    }
+
+    let output_crlf = match autocrlf {
+        CoreAutocrlf::True => true,
+        CoreAutocrlf::Input => false,
+        CoreAutocrlf::False => core_eol.is_crlf(),
+    };
+
+    let mut modes = HashMap::with_capacity(states.len());
+    for (path, st) in states {
+        let mode = if !matches!(st.filter.as_str(), "" | "unspecified" | "unset")
+            || st.ident == "set"
+            || !matches!(st.encoding.as_str(), "" | "unspecified" | "unset")
+        {
+            PathFilterMode::FallbackExternalFilter
+        } else if st.text == "unset" || st.eol == "lf" {
+            PathFilterMode::KeepRaw
+        } else if st.eol == "crlf" {
+            if st.text == "auto" {
+                PathFilterMode::AutoLfToCrlf
+            } else {
+                PathFilterMode::ForceLfToCrlf
+            }
+        } else if st.text == "set" {
+            if output_crlf {
+                PathFilterMode::ForceLfToCrlf
+            } else {
+                PathFilterMode::KeepRaw
+            }
+        } else if st.text == "auto" {
+            if output_crlf {
+                PathFilterMode::AutoLfToCrlf
+            } else {
+                PathFilterMode::KeepRaw
+            }
+        } else if autocrlf == CoreAutocrlf::True {
+            PathFilterMode::AutoLfToCrlf
+        } else {
+            PathFilterMode::KeepRaw
+        };
+        modes.insert(path, mode);
+    }
+
+    Ok(modes)
+}
+
+/// Reads `HEAD` blobs (with `core.autocrlf`, `core.eol`, and `.gitattributes` filters applied) for
+/// a batch of relative paths, caching `HEAD` tree OIDs and capping allocations by `max_file_bytes`.
+pub fn read_head_baselines_batch_capped(
+    repo_root: &Path,
+    rel_paths: &[String],
+    max_file_bytes: usize,
+) -> io::Result<HashMap<String, Option<Vec<u8>>>> {
+    let mut results = HashMap::with_capacity(rel_paths.len());
+    if rel_paths.is_empty() {
+        return Ok(results);
+    }
+
+    let tree = match load_head_tree_cached(repo_root) {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            for rel in rel_paths {
+                results.insert(rel.clone(), None);
+            }
+            return Ok(results);
+        }
+        Err(_) => {
+            for rel in rel_paths {
+                let capped = read_head_baseline_filtered(repo_root, rel)
+                    .unwrap_or(None)
+                    .filter(|b| b.len() <= max_file_bytes);
+                results.insert(rel.clone(), capped);
+            }
+            return Ok(results);
+        }
+    };
+
     let mut matched: Vec<(String, String, String)> = Vec::new();
     for rel in rel_paths {
-        let key = normalize_rel_path(rel);
-        if let Some((oid, orig_git_path)) = head_index.get(&key) {
-            matched.push((rel.clone(), oid.clone(), orig_git_path.clone()));
+        let rel_fwd = rel.replace('\\', "/");
+        if let Some(oid) = tree.exact.get(&rel_fwd) {
+            matched.push((rel.clone(), oid.clone(), rel_fwd));
         } else {
-            results.insert(rel.clone(), None);
+            let key = normalize_rel_path(rel);
+            if let Some((oid, orig_git_path)) = tree.folded.get(&key) {
+                matched.push((rel.clone(), oid.clone(), orig_git_path.clone()));
+            } else {
+                results.insert(rel.clone(), None);
+            }
         }
     }
 
@@ -740,22 +1095,58 @@ pub fn read_head_baselines_batch(
         return Ok(results);
     }
 
-    if has_custom_gitattributes(repo_root) {
-        for (rel, _, orig_git_path) in matched {
-            results.insert(
-                rel,
-                read_head_baseline_filtered(repo_root, &orig_git_path).unwrap_or(None),
-            );
+    let (autocrlf, core_eol) = read_git_eol_config(repo_root);
+    let git_paths: Vec<String> = matched.iter().map(|(_, _, p)| p.clone()).collect();
+    let filter_modes = match resolve_batch_filter_modes(repo_root, &git_paths, autocrlf, core_eol) {
+        Ok(m) => m,
+        Err(_) => {
+            for (rel, _, orig_git_path) in matched {
+                let capped = read_head_baseline_filtered(repo_root, &orig_git_path)
+                    .unwrap_or(None)
+                    .filter(|b| b.len() <= max_file_bytes);
+                results.insert(rel, capped);
+            }
+            return Ok(results);
         }
+    };
+
+    let mut batch_items: Vec<(String, String, String, PathFilterMode)> =
+        Vec::with_capacity(matched.len());
+    let mut fallback_items: Vec<(String, String)> = Vec::new();
+
+    for (rel, oid, orig_git_path) in matched {
+        let mode = filter_modes
+            .get(&orig_git_path)
+            .copied()
+            .unwrap_or(PathFilterMode::KeepRaw);
+        if mode == PathFilterMode::FallbackExternalFilter {
+            fallback_items.push((rel, orig_git_path));
+        } else {
+            batch_items.push((rel, oid, orig_git_path, mode));
+        }
+    }
+
+    for (rel, orig_git_path) in fallback_items {
+        let capped = read_head_baseline_filtered(repo_root, &orig_git_path)
+            .unwrap_or(None)
+            .filter(|b| b.len() <= max_file_bytes);
+        results.insert(rel, capped);
+    }
+
+    if batch_items.is_empty() {
         return Ok(results);
     }
 
-    let lf_to_crlf = read_core_autocrlf_enabled(repo_root);
-    let mut unique_oids: Vec<String> = Vec::with_capacity(matched.len());
-    let mut oid_blobs: HashMap<String, Option<Vec<u8>>> = HashMap::new();
-    for (_, oid, _) in &matched {
-        if !oid_blobs.contains_key(oid) {
-            oid_blobs.insert(oid.clone(), None);
+    enum BatchBlob {
+        Raw(Vec<u8>),
+        Oversized,
+    }
+
+    let mut unique_oids: Vec<String> = Vec::with_capacity(batch_items.len());
+    let mut oid_blobs: HashMap<String, BatchBlob> = HashMap::new();
+    let mut seen_oids = std::collections::HashSet::with_capacity(batch_items.len());
+    for (_, oid, _, _) in &batch_items {
+        if seen_oids.insert(oid.clone()) {
             unique_oids.push(oid.clone());
         }
     }
@@ -772,11 +1163,11 @@ pub fn read_head_baselines_batch(
     {
         Ok(c) => c,
         Err(_) => {
-            for (rel, _, orig_git_path) in matched {
-                results.insert(
-                    rel,
-                    read_head_baseline_filtered(repo_root, &orig_git_path).unwrap_or(None),
-                );
+            for (rel, _, orig_git_path, _) in batch_items {
+                let capped = read_head_baseline_filtered(repo_root, &orig_git_path)
+                    .unwrap_or(None)
+                    .filter(|b| b.len() <= max_file_bytes);
+                results.insert(rel, capped);
             }
             return Ok(results);
         }
@@ -819,6 +1210,16 @@ pub fn read_head_baselines_batch(
                 else {
                     break;
                 };
+                if size > max_file_bytes {
+                    let to_skip = (size as u64).saturating_add(1);
+                    if io::copy(&mut reader.by_ref().take(to_skip), &mut io::sink()).is_err() {
+                        break;
+                    }
+                    if kind == "blob" {
+                        oid_blobs.insert(oid.clone(), BatchBlob::Oversized);
+                    }
+                    continue;
+                }
                 let mut payload = vec![0u8; size];
                 if reader.read_exact(&mut payload).is_err() {
                     break;
@@ -826,10 +1227,7 @@ pub fn read_head_baselines_batch(
                 let mut lf = [0u8; 1];
                 let _ = reader.read_exact(&mut lf);
                 if kind == "blob" {
-                    if lf_to_crlf {
-                        payload = maybe_lf_to_crlf(payload);
-                    }
-                    oid_blobs.insert(oid.clone(), Some(payload));
+                    oid_blobs.insert(oid.clone(), BatchBlob::Raw(payload));
                 }
             }
         }
@@ -838,57 +1236,33 @@ pub fn read_head_baselines_batch(
 
     let _ = child.wait();
 
-    for (rel, oid, orig_git_path) in matched {
-        if let Some(Some(bytes)) = oid_blobs.get(&oid) {
-            results.insert(rel, Some(bytes.clone()));
-        } else {
-            results.insert(
-                rel,
-                read_head_baseline_filtered(repo_root, &orig_git_path).unwrap_or(None),
-            );
+    for (rel, oid, orig_git_path, mode) in batch_items {
+        match oid_blobs.get(&oid) {
+            Some(BatchBlob::Raw(raw)) => {
+                let converted = match mode {
+                    PathFilterMode::KeepRaw | PathFilterMode::FallbackExternalFilter => raw.clone(),
+                    PathFilterMode::AutoLfToCrlf => apply_auto_lf_to_crlf(raw.clone()),
+                    PathFilterMode::ForceLfToCrlf => apply_force_lf_to_crlf(raw.clone()),
+                };
+                results.insert(rel, Some(converted));
+            }
+            Some(BatchBlob::Oversized) => {
+                results.insert(rel, None);
+            }
+            None => {
+                let capped = read_head_baseline_filtered(repo_root, &orig_git_path)
+                    .unwrap_or(None)
+                    .filter(|b| b.len() <= max_file_bytes);
+                results.insert(rel, capped);
+            }
         }
     }
 
     Ok(results)
 }
 
-fn has_custom_gitattributes(repo_root: &Path) -> bool {
-    if repo_root.join(".gitattributes").is_file() {
-        return true;
-    }
-    if let Some(git_dir) = resolve_git_dir(repo_root) {
-        if let Ok(raw) = fs::read_to_string(git_dir.join("info").join("attributes")) {
-            return raw
-                .lines()
-                .map(str::trim)
-                .any(|l| !l.is_empty() && !l.starts_with('#'));
-        }
-    }
-    false
-}
-
-fn read_core_autocrlf_enabled(repo_root: &Path) -> bool {
-    Command::new("git")
-        .arg("--no-optional-locks")
-        .arg("-C")
-        .arg(repo_root)
-        .args(["config", "--get", "core.autocrlf"])
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .is_some_and(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .trim()
-                .eq_ignore_ascii_case("true")
-        })
-}
-
-fn maybe_lf_to_crlf(raw: Vec<u8>) -> Vec<u8> {
-    if raw.contains(&0)
-        || !raw.contains(&b'\n')
-        || raw.windows(2).any(|w| w == b"\r\n")
-    {
+fn apply_auto_lf_to_crlf(raw: Vec<u8>) -> Vec<u8> {
+    if raw.contains(&0) || raw.contains(&b'\r') || !raw.contains(&b'\n') {
         return raw;
     }
     let lf_count = raw.iter().filter(|&&b| b == b'\n').count();
@@ -898,6 +1272,23 @@ fn maybe_lf_to_crlf(raw: Vec<u8>) -> Vec<u8> {
             out.push(b'\r');
         }
         out.push(b);
+    }
+    out
+}
+
+fn apply_force_lf_to_crlf(raw: Vec<u8>) -> Vec<u8> {
+    if !raw.contains(&b'\n') {
+        return raw;
+    }
+    let lf_count = raw.iter().filter(|&&b| b == b'\n').count();
+    let mut out = Vec::with_capacity(raw.len() + lf_count);
+    let mut prev = 0u8;
+    for &b in &raw {
+        if b == b'\n' && prev != b'\r' {
+            out.push(b'\r');
+        }
+        out.push(b);
+        prev = b;
     }
     out
 }

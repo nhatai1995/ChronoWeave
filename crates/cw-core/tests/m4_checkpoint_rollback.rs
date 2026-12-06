@@ -4,15 +4,15 @@ use std::process::Command;
 
 use cw_core::cas::CasStore;
 use cw_core::checkpoint::{
-    create_checkpoint, delete_checkpoint, list_checkpoints, rollback_checkpoint, CheckpointManifest,
-    RollbackOptions,
+    create_checkpoint, create_checkpoint_with_limits, delete_checkpoint, list_checkpoints,
+    rollback_checkpoint, CheckpointManifest, RollbackOptions,
 };
 use cw_core::config::CwConfig;
 use cw_core::db::{init_db, open_db, register_workspace};
 use cw_core::gc::run_gc_with_grace;
 use cw_core::git::{
     is_gitignored, normalize_path, read_gitignore_rules, read_head_baseline_filtered,
-    read_head_baselines_batch,
+    read_head_baselines_batch, read_head_baselines_batch_capped,
 };
 use cw_core::graph::{
     capture_file_revision, capture_file_revisions_batch, reconcile_workspace_offline_changes,
@@ -724,4 +724,201 @@ fn r4_r5_gitignore_dir_globstar_negation_and_short_pem_tail() {
         assert!(res.redactions >= 1, "R5 failed to redact short PEM tail: {short_tail}");
         assert!(!res.text.contains("PRIVATE KEY-----"));
     }
+}
+
+#[test]
+fn f1_f2_gitattributes_core_eol_nested_attrs_lone_cr_blob_cap_and_head_cache() {
+    let repo = TempDir::new().unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.email", "dev@example.com"],
+        &["config", "user.name", "Dev"],
+        &["config", "core.autocrlf", "false"],
+        &["config", "core.eol", "crlf"],
+    ] {
+        let out = Command::new("git").arg("-C").arg(repo.path()).args(args).output().unwrap();
+        assert!(out.status.success());
+    }
+
+    fs::create_dir_all(repo.path().join("sub")).unwrap();
+    fs::write(
+        repo.path().join(".gitattributes"),
+        "* text=auto\n*.lf eol=lf\n*.crlf text eol=crlf\n*.bin binary\n",
+    )
+    .unwrap();
+    fs::write(repo.path().join("sub/.gitattributes"), "*.sub eol=crlf\n").unwrap();
+
+    fs::write(repo.path().join("auto.txt"), b"hello\nworld\n").unwrap();
+    fs::write(repo.path().join("explicit.lf"), b"stay\nlf\n").unwrap();
+    fs::write(repo.path().join("explicit.crlf"), b"a\rb\nc\n").unwrap();
+    fs::write(repo.path().join("lonecr.txt"), b"alpha\rbeta\ngamma\n").unwrap();
+    fs::write(repo.path().join("sub/nested.sub"), b"nested\nline2\n").unwrap();
+    fs::write(repo.path().join("raw.bin"), b"b1\nb2\n").unwrap();
+    fs::write(repo.path().join("small.txt"), b"123456789\n").unwrap();
+    fs::write(repo.path().join("big.txt"), "x".repeat(64)).unwrap();
+
+    for args in [&["add", "."][..], &["commit", "-m", "attrs matrix"]] {
+        let out = Command::new("git").arg("-C").arg(repo.path()).args(args).output().unwrap();
+        assert!(out.status.success());
+    }
+
+    let queries: Vec<String> = [
+        "auto.txt",
+        "explicit.lf",
+        "explicit.crlf",
+        "lonecr.txt",
+        "sub/nested.sub",
+        "raw.bin",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    let batch = read_head_baselines_batch(repo.path(), &queries).unwrap();
+    for q in &queries {
+        let expected = read_head_baseline_filtered(repo.path(), q).unwrap();
+        assert_eq!(
+            batch.get(q).cloned().unwrap_or(None),
+            expected,
+            "core.eol=crlf + .gitattributes batch mismatch for `{q}`"
+        );
+    }
+    // Lone CR must prevent CRLF conversion under `* text=auto`, while `eol=crlf` forces LF -> CRLF.
+    assert_eq!(
+        batch.get("lonecr.txt").unwrap().as_deref(),
+        Some(&b"alpha\rbeta\ngamma\n"[..])
+    );
+    assert_eq!(
+        batch.get("explicit.crlf").unwrap().as_deref(),
+        Some(&b"a\rb\r\nc\r\n"[..])
+    );
+    assert_eq!(
+        batch.get("sub/nested.sub").unwrap().as_deref(),
+        Some(&b"nested\r\nline2\r\n"[..])
+    );
+
+    // Switching to core.autocrlf=input must keep LF even with core.eol=crlf and `* text=auto`.
+    let out_in = Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["config", "core.autocrlf", "input"])
+        .output()
+        .unwrap();
+    assert!(out_in.status.success());
+    let batch_input = read_head_baselines_batch(repo.path(), &queries).unwrap();
+    for q in &["auto.txt", "explicit.lf", "lonecr.txt", "raw.bin"] {
+        let expected = read_head_baseline_filtered(repo.path(), q).unwrap();
+        assert_eq!(
+            batch_input.get(*q).cloned().unwrap_or(None),
+            expected,
+            "autocrlf=input mismatch for `{q}`"
+        );
+    }
+
+    // Blob size cap skips oversized blobs without OOM and preserves small ones.
+    let capped = read_head_baselines_batch_capped(
+        repo.path(),
+        &["small.txt".to_string(), "big.txt".to_string()],
+        16,
+    )
+    .unwrap();
+    assert!(capped.get("small.txt").unwrap().is_some());
+    assert_eq!(capped.get("big.txt").unwrap(), &None);
+
+    // Committing a new HEAD must invalidate the cached HEAD tree index automatically.
+    fs::write(repo.path().join("small.txt"), b"updated\n").unwrap();
+    for args in [&["add", "small.txt"][..], &["commit", "-m", "move head"]] {
+        let out = Command::new("git").arg("-C").arg(repo.path()).args(args).output().unwrap();
+        assert!(out.status.success());
+    }
+    let after_commit =
+        read_head_baselines_batch(repo.path(), &["small.txt".to_string()]).unwrap();
+    assert_eq!(
+        after_commit.get("small.txt").unwrap().as_deref(),
+        Some(&b"updated\n"[..])
+    );
+}
+
+#[test]
+fn m31_numeric_checkpoint_label_and_checkpoint_cap_check() {
+    let data = TempDir::new().unwrap();
+    let repo = TempDir::new().unwrap();
+    init_temp_git_repo(repo.path());
+
+    let db_path = data.path().join("graph.db");
+    let mut conn = open_db(&db_path).unwrap();
+    init_db(&mut conn).unwrap();
+    let cas = CasStore::new(data.path().join("objects"), 2 * 1024 * 1024);
+    let norm_root = normalize_path(repo.path()).unwrap();
+    let now_ms: i64 = 1_780_000_000_000;
+    let ws_id = register_workspace(&mut conn, &norm_root, Some("main"), now_ms).unwrap();
+
+    // Numeric label `"20261206"` should be resolvable directly without colliding with ID #1,
+    // while `#1` still forces lookup by numeric ID.
+    fs::write(repo.path().join("src/lib.rs"), "pub fn numeric_good() -> i32 { 7 }\r\n").unwrap();
+    let cp = create_checkpoint(&mut conn, &cas, ws_id, repo.path(), "20261206", now_ms).unwrap();
+    assert_eq!(cp.id, 1);
+    fs::write(repo.path().join("src/lib.rs"), "pub fn numeric_bad() {}\r\n").unwrap();
+
+    let rb_label = rollback_checkpoint(
+        &mut conn,
+        &cas,
+        ws_id,
+        repo.path(),
+        Some("20261206"),
+        &RollbackOptions {
+            dry_run: false,
+            force: false,
+            create_safety_checkpoint: false,
+        },
+        now_ms + 100,
+    )
+    .unwrap();
+    assert_eq!(rb_label.checkpoint_id, cp.id);
+    assert_eq!(
+        fs::read_to_string(repo.path().join("src/lib.rs")).unwrap(),
+        "pub fn numeric_good() -> i32 { 7 }\r\n"
+    );
+
+    fs::write(repo.path().join("src/lib.rs"), "pub fn numeric_bad2() {}\r\n").unwrap();
+    let rb_hash_id = rollback_checkpoint(
+        &mut conn,
+        &cas,
+        ws_id,
+        repo.path(),
+        Some("#1"),
+        &RollbackOptions {
+            dry_run: false,
+            force: false,
+            create_safety_checkpoint: false,
+        },
+        now_ms + 200,
+    )
+    .unwrap();
+    assert_eq!(rb_hash_id.checkpoint_id, cp.id);
+
+    // Cap check: 4 dirty files + 1 oversized file under tight limit (max_entries = 2, max_bytes = 512).
+    for i in 0..4 {
+        fs::write(
+            repo.path().join(format!("src/cap_{i}.txt")),
+            format!("small file {i}\n"),
+        )
+        .unwrap();
+    }
+    fs::write(repo.path().join("src/cap_big.txt"), "B".repeat(2048)).unwrap();
+
+    let capped_cp = create_checkpoint_with_limits(
+        &mut conn,
+        &cas,
+        ws_id,
+        repo.path(),
+        "capped",
+        now_ms + 300,
+        2,
+        512,
+    )
+    .unwrap();
+    assert!(capped_cp.cap_exceeded);
+    assert_eq!(capped_cp.file_count, 2);
+    assert!(capped_cp.skipped_files >= 3);
 }

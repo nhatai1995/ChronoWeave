@@ -97,6 +97,30 @@ pub fn create_checkpoint(
     label: &str,
     now_ms: i64,
 ) -> io::Result<CreateCheckpointReport> {
+    create_checkpoint_with_limits(
+        conn,
+        cas,
+        workspace_id,
+        workspace_root,
+        label,
+        now_ms,
+        MAX_CHECKPOINT_ENTRIES,
+        MAX_CHECKPOINT_TOTAL_BYTES,
+    )
+}
+
+/// Same as `create_checkpoint`, allowing custom entry and byte safety caps for testing.
+#[allow(clippy::too_many_arguments)]
+pub fn create_checkpoint_with_limits(
+    conn: &mut Connection,
+    cas: &CasStore,
+    workspace_id: i64,
+    workspace_root: &Path,
+    label: &str,
+    now_ms: i64,
+    max_entries: usize,
+    max_total_bytes: u64,
+) -> io::Result<CreateCheckpointReport> {
     let dirty = git_dirty_files(workspace_root).unwrap_or_default();
     let cwignore = read_cwignore(workspace_root);
     let gitignore = read_gitignore_rules(workspace_root);
@@ -147,7 +171,7 @@ pub fn create_checkpoint(
         }
         // Check entry/byte caps BEFORE reading large files into RAM.
         let est_next_bytes = captured_bytes.saturating_add(meta.len());
-        if captured_entries >= MAX_CHECKPOINT_ENTRIES || est_next_bytes > MAX_CHECKPOINT_TOTAL_BYTES {
+        if captured_entries >= max_entries || est_next_bytes > max_total_bytes {
             cap_exceeded = true;
             skipped_files += 1;
             entries_map.insert(
@@ -164,7 +188,7 @@ pub fn create_checkpoint(
         match read_file_with_retry(&disk_path) {
             Ok(bytes) => {
                 let next_bytes = captured_bytes.saturating_add(bytes.len() as u64);
-                if captured_entries >= MAX_CHECKPOINT_ENTRIES || next_bytes > MAX_CHECKPOINT_TOTAL_BYTES {
+                if captured_entries >= max_entries || next_bytes > max_total_bytes {
                     cap_exceeded = true;
                     skipped_files += 1;
                     entries_map.insert(
@@ -677,15 +701,31 @@ fn resolve_checkpoint_target(
             .optional();
     };
 
+    if let Some(id_str) = raw.strip_prefix('#') {
+        if let Ok(id) = id_str.parse::<i64>() {
+            return conn
+                .query_row(
+                    "SELECT id, label, manifest_hash, created_at
+                     FROM checkpoints WHERE workspace_id = ?1 AND id = ?2",
+                    params![workspace_id, id],
+                    map_row,
+                )
+                .optional();
+        }
+    }
+
     if let Ok(id) = raw.parse::<i64>() {
-        return conn
+        if let Some(found) = conn
             .query_row(
                 "SELECT id, label, manifest_hash, created_at
                  FROM checkpoints WHERE workspace_id = ?1 AND id = ?2",
                 params![workspace_id, id],
                 map_row,
             )
-            .optional();
+            .optional()?
+        {
+            return Ok(Some(found));
+        }
     }
 
     conn.query_row(

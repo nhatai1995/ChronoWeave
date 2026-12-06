@@ -13,7 +13,7 @@ use crate::db::{
 use crate::extractor::{extract_errors, extract_mentioned_paths, format_extracted_errors};
 use crate::git::{
     head_tail_excerpt, is_cwignored, read_cwignore, read_head_baseline_filtered,
-    read_head_baselines_batch, resolve_safe_workspace_rel_path, strip_ansi,
+    read_head_baselines_batch_capped, resolve_safe_workspace_rel_path, strip_ansi,
 };
 use crate::redactor::SecretRedactor;
 
@@ -1055,7 +1055,7 @@ pub fn capture_file_revisions_batch_with_kind(
     }
 
     if !need_head.is_empty() {
-        match read_head_baselines_batch(workspace_root, &need_head) {
+        match read_head_baselines_batch_capped(workspace_root, &need_head, cas.max_file_bytes()) {
             Ok(head_map) => {
                 for (norm_path, maybe_bytes) in head_map {
                     let h = match maybe_bytes {
