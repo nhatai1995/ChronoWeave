@@ -300,16 +300,18 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 /// Thread-agnostic process-lifetime singleton lock held until SQLite WAL shutdown completes (`R1`).
 /// Backed by an exclusive Windows file share handle (`share_mode(0)`), which releases cleanly on drop
 /// from any thread and automatically on process crash.
+#[derive(Debug)]
 pub struct SingletonLock(#[allow(dead_code)] File);
 
 /// Acquires an exclusive lockfile at `<data_dir>/daemon.lock`, retrying transient AV/indexer
-/// sharing violations (code 32) and verifying an active daemon responds on `pipe_path` before
-/// returning `AlreadyExists` (`F5`). Rejects reparse points on the lockfile path.
+/// sharing violations (code 32) up to ~1s with exponential backoff and checking `pipe_path`
+/// before returning `AlreadyExists` (`F5`/`A8`). Rejects reparse points on the lockfile path.
 pub fn acquire_singleton_lock(data_dir: &Path, pipe_path: &str) -> io::Result<SingletonLock> {
     std::fs::create_dir_all(data_dir)?;
     let lock_path = data_dir.join("daemon.lock");
 
-    const MAX_ATTEMPTS: usize = 6; // initial attempt + 5 retries x 50 ms
+    // 50 + 100 + 150 + 200 + 250 + 250 = 1000 ms retry window for transient AV/indexer locks (A8).
+    const RETRY_DELAYS_MS: &[u64] = &[50, 100, 150, 200, 250, 250];
     let mut attempt = 0usize;
     loop {
         match OpenOptions::new()
@@ -335,9 +337,32 @@ pub fn acquire_singleton_lock(data_dir: &Path, pipe_path: &str) -> io::Result<Si
                 return Ok(SingletonLock(file));
             }
             Err(e) if e.raw_os_error() == Some(32) => {
-                attempt += 1;
-                if attempt < MAX_ATTEMPTS {
-                    thread::sleep(Duration::from_millis(50));
+                if attempt == 2 {
+                    match probe_daemon_pipe_ping(pipe_path) {
+                        Ok(true) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::AlreadyExists,
+                                format!(
+                                    "chronoweave-daemon singleton lock already held at {} and daemon responded on {pipe_path}",
+                                    lock_path.display()
+                                ),
+                            ));
+                        }
+                        Err(pe)
+                            if pe.kind() == io::ErrorKind::PermissionDenied
+                                || pe.raw_os_error() == Some(5) =>
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                format!("daemon pipe access denied at {pipe_path}: {pe}"),
+                            ));
+                        }
+                        Ok(false) | Err(_) => {}
+                    }
+                }
+                if let Some(&delay_ms) = RETRY_DELAYS_MS.get(attempt) {
+                    attempt += 1;
+                    thread::sleep(Duration::from_millis(delay_ms));
                     continue;
                 }
                 return match probe_daemon_pipe_ping(pipe_path) {
@@ -415,8 +440,25 @@ pub fn is_pipe_owned_by_current_user(pipe_path: &str) -> io::Result<bool> {
     verify_pipe_handle_same_user(file.as_raw_handle() as _)
 }
 
-/// Pings an existing daemon named pipe after confirming its server runs under the current user SID.
+/// Pings an existing daemon named pipe with a bounded 1 s timeout (`N2`) after confirming
+/// its server runs under the current user SID.
 pub fn probe_daemon_pipe_ping(pipe_path: &str) -> io::Result<bool> {
+    let pipe_owned = pipe_path.to_string();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<io::Result<bool>>(1);
+    thread::spawn(move || {
+        let res = probe_daemon_pipe_ping_blocking(&pipe_owned);
+        let _ = tx.send(res);
+    });
+    match rx.recv_timeout(Duration::from_millis(1000)) {
+        Ok(res) => res,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("timed out waiting for daemon pipe ping reply at {pipe_path}"),
+        )),
+    }
+}
+
+fn probe_daemon_pipe_ping_blocking(pipe_path: &str) -> io::Result<bool> {
     let mut attempts = 0usize;
     let mut file = loop {
         match open_pipe_client_with_wait(pipe_path, 300) {
