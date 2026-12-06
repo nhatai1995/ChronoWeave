@@ -390,3 +390,117 @@ async fn live_daemon_sddl_singleton_watcher_cmd_reconcile_and_stop() {
         .expect("daemon task panicked");
     assert!(join_res.is_ok(), "daemon returned error: {join_res:?}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r1_r3_r7_stop_during_reconcile_singleton_and_second_daemon_exit() {
+    let data = TempDir::new().unwrap();
+    let repo = TempDir::new().unwrap();
+    init_temp_git_repo(repo.path());
+
+    let db_path = data.path().join("graph.db");
+    {
+        let mut conn = open_db(&db_path).unwrap();
+        init_db(&mut conn).unwrap();
+        let norm = normalize_path(repo.path()).unwrap();
+        register_workspace(&mut conn, &norm, Some("main"), 1_780_000_000_000).unwrap();
+    }
+
+    // Create 250 offline files before daemon boot so startup reconcile runs across multiple slices.
+    fs::create_dir_all(repo.path().join("src/off")).unwrap();
+    for i in 0..250 {
+        fs::write(
+            repo.path().join(format!("src/off/f_{i:03}.rs")),
+            format!("pub fn off_{i}() -> i32 {{ {i} }}\n"),
+        )
+        .unwrap();
+    }
+
+    let cfg = CwConfig::default();
+    let (tx1, rx1) = watch::channel(false);
+    let d_handle1 = tokio::spawn(run_daemon_with_shutdown(
+        data.path().to_path_buf(),
+        cfg.clone(),
+        tx1,
+        rx1,
+    ));
+
+    let mut ready = false;
+    for _ in 0..40 {
+        if send_pipe(data.path(), &DaemonRequest::Ping).is_ok_and(|r| r.ok) {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(ready, "daemon 1 failed to start");
+
+    // R7: Second same-user daemon must return AlreadyExists (NOT PermissionDenied).
+    let (tx_dup, rx_dup) = watch::channel(false);
+    let dup_err = run_daemon_with_shutdown(data.path().to_path_buf(), cfg.clone(), tx_dup, rx_dup)
+        .await
+        .unwrap_err();
+    assert_eq!(dup_err.kind(), std::io::ErrorKind::AlreadyExists);
+
+    // R1/R3: Stop mid-reconcile must complete cleanly in < 2 s without losing singleton guarantees.
+    let stop_start = Instant::now();
+    let stop_resp = send_pipe(data.path(), &DaemonRequest::Stop).unwrap();
+    assert!(stop_resp.ok);
+    let join1 = tokio::time::timeout(Duration::from_secs(2), d_handle1)
+        .await
+        .expect("stop mid-reconcile exceeded 2 s")
+        .expect("daemon 1 panicked");
+    assert!(join1.is_ok(), "daemon 1 exited with error: {join1:?}");
+    assert!(
+        stop_start.elapsed() < Duration::from_secs(2),
+        "stop took {:?}",
+        stop_start.elapsed()
+    );
+
+    // Immediately start daemon 2, allow reconcile to finish all 250 files, and confirm zero dupes.
+    let (tx2, rx2) = watch::channel(false);
+    let d_handle2 = tokio::spawn(run_daemon_with_shutdown(
+        data.path().to_path_buf(),
+        cfg,
+        tx2,
+        rx2,
+    ));
+
+    let mut all_done = false;
+    for _ in 0..80 {
+        let conn = open_db(&db_path).unwrap();
+        let cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM file_revisions WHERE rel_path LIKE 'src/off/%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if cnt >= 250 {
+            all_done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(all_done, "daemon 2 failed to complete batched offline reconcile");
+
+    {
+        let conn = open_db(&db_path).unwrap();
+        let (total, distinct): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COUNT(DISTINCT rel_path) FROM file_revisions WHERE rel_path LIKE 'src/off/%'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(total, 250);
+        assert_eq!(distinct, 250);
+    }
+
+    let stop2 = send_pipe(data.path(), &DaemonRequest::Stop).unwrap();
+    assert!(stop2.ok);
+    let join2 = tokio::time::timeout(Duration::from_secs(3), d_handle2)
+        .await
+        .expect("daemon 2 stop timed out")
+        .expect("daemon 2 panicked");
+    assert!(join2.is_ok());
+}

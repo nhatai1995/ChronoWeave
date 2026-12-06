@@ -175,7 +175,13 @@ impl WatcherManager {
     /// Drains all queued notify events, flushes expired debounced paths, and triggers
     /// throttled `Rescan` reconciliation when safe (no active running command).
     pub fn tick(&mut self, writer: &WriterHandle) {
-        self.drain_raw_events();
+        self.drain_raw_events(writer);
+
+        for ws_id in writer.take_rescan_requests() {
+            if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+                ws.pending_rescan = true;
+            }
+        }
 
         let now = Instant::now();
         let now_ms = current_epoch_ms();
@@ -228,7 +234,7 @@ impl WatcherManager {
     /// Synchronously drains all buffered notify events and flushes matching workspace debouncers
     /// directly into the writer queue.
     pub fn force_flush(&mut self, target_workspace: Option<&str>, writer: &WriterHandle) {
-        self.drain_raw_events();
+        self.drain_raw_events(writer);
         let now_ms = current_epoch_ms();
         let target_norm = target_workspace.map(|p| normalize_for_match(Path::new(p)));
 
@@ -255,14 +261,14 @@ impl WatcherManager {
         }
     }
 
-    fn drain_raw_events(&mut self) {
+    fn drain_raw_events(&mut self, writer: &WriterHandle) {
         let now = Instant::now();
         while let Ok(msg) = self.raw_rx.try_recv() {
             let Some(ws) = self.workspaces.get_mut(&msg.workspace_id) else {
                 continue;
             };
             match msg.result {
-                Ok(event) => Self::process_event(ws, &event, now),
+                Ok(event) => Self::process_event(ws, &event, now, writer),
                 Err(e) => {
                     warn!(ws = msg.workspace_id, err = %e, "notify watcher error; scheduling rescan");
                     ws.pending_rescan = true;
@@ -271,7 +277,12 @@ impl WatcherManager {
         }
     }
 
-    fn process_event(ws: &mut WatchedWorkspace, event: &Event, now: Instant) {
+    fn process_event(
+        ws: &mut WatchedWorkspace,
+        event: &Event,
+        now: Instant,
+        writer: &WriterHandle,
+    ) {
         if event.need_rescan() {
             ws.pending_rescan = true;
         }
@@ -300,6 +311,7 @@ impl WatcherManager {
 
             if rel_path.eq_ignore_ascii_case(".cwignore") {
                 ws.cwignore = read_cwignore(&ws.root);
+                writer.invalidate_cwignore(ws.id, ws.root.clone());
                 continue;
             }
             if rel_path.eq_ignore_ascii_case(".gitignore") {

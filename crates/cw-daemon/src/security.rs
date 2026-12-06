@@ -1,19 +1,29 @@
 use std::ffi::c_void;
+use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
+use std::path::Path;
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, ERROR_INSUFFICIENT_BUFFER, HANDLE, HLOCAL};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, LocalFree, ERROR_INSUFFICIENT_BUFFER, HANDLE, HLOCAL,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
     SE_FILE_OBJECT, SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    GetTokenInformation, TokenAppContainerSid, TokenElevation, TokenUser, DACL_SECURITY_INFORMATION,
-    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
-    TOKEN_APPCONTAINER_INFORMATION, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
+    EqualSid, GetTokenInformation, TokenAppContainerSid, TokenElevation, TokenUser,
+    DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    SECURITY_ATTRIBUTES, TOKEN_APPCONTAINER_INFORMATION, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
+use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 
 /// Returns the Windows SID string (e.g. `S-1-5-21-...`) of the current process user.
 pub fn current_user_sid_string() -> io::Result<String> {
@@ -279,6 +289,126 @@ pub fn query_pipe_sddl_for_path(pipe_path: &str) -> io::Result<String> {
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Thread-agnostic process-lifetime singleton lock held until SQLite WAL shutdown completes (`R1`).
+/// Backed by an exclusive Windows file share handle (`share_mode(0)`), which releases cleanly on drop
+/// from any thread and automatically on process crash.
+pub struct SingletonLock(#[allow(dead_code)] File);
+
+/// Acquires an exclusive lockfile at `<data_dir>/daemon.lock`, returning `AlreadyExists` when held
+/// by another running daemon instance (even across tasks on the same thread) or `PermissionDenied`
+/// on ACL denial.
+pub fn acquire_singleton_lock(data_dir: &Path) -> io::Result<SingletonLock> {
+    std::fs::create_dir_all(data_dir)?;
+    let lock_path = data_dir.join("daemon.lock");
+    match OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&lock_path)
+    {
+        Ok(file) => Ok(SingletonLock(file)),
+        Err(e) if e.raw_os_error() == Some(32) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "chronoweave-daemon singleton lock already held at {}",
+                lock_path.display()
+            ),
+        )),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(5) => {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "chronoweave-daemon singleton lock access denied at {}: {e}",
+                    lock_path.display()
+                ),
+            ))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Probes an existing named pipe as a client (`SECURITY_IDENTIFICATION`) to verify whether
+/// its server process runs under the current user SID (distinguishing same-user running daemon
+/// from cross-principal pipe squatting under `ERROR_ACCESS_DENIED`).
+pub fn is_pipe_owned_by_current_user(pipe_path: &str) -> io::Result<bool> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+        .open(pipe_path)?;
+
+    let mut server_pid = 0u32;
+    let ok_pid = unsafe { GetNamedPipeServerProcessId(file.as_raw_handle() as _, &mut server_pid) };
+    if ok_pid == 0 || server_pid == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    let srv_proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, server_pid) };
+    if srv_proc.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let _proc_guard = HandleGuard(srv_proc);
+
+    let mut srv_tok: HANDLE = ptr::null_mut();
+    if unsafe { OpenProcessToken(srv_proc, TOKEN_QUERY, &mut srv_tok) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _srv_tok_guard = HandleGuard(srv_tok);
+
+    let mut my_tok: HANDLE = ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut my_tok) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _my_tok_guard = HandleGuard(my_tok);
+
+    fn read_token_user(tok: HANDLE) -> io::Result<Vec<u64>> {
+        let mut needed = 0u32;
+        let ok1 = unsafe { GetTokenInformation(tok, TokenUser, ptr::null_mut(), 0, &mut needed) };
+        if ok1 == 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
+                return Err(err);
+            }
+        }
+        if needed == 0 {
+            return Err(io::Error::other("empty TokenUser"));
+        }
+        let mut buf = vec![0u64; (needed as usize).div_ceil(std::mem::size_of::<u64>())];
+        if unsafe {
+            GetTokenInformation(
+                tok,
+                TokenUser,
+                buf.as_mut_ptr().cast::<c_void>(),
+                needed,
+                &mut needed,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(buf)
+    }
+
+    let srv_buf = read_token_user(srv_tok)?;
+    let my_buf = read_token_user(my_tok)?;
+    let srv_user = unsafe { &*(srv_buf.as_ptr().cast::<TOKEN_USER>()) };
+    let my_user = unsafe { &*(my_buf.as_ptr().cast::<TOKEN_USER>()) };
+    Ok(unsafe { EqualSid(srv_user.User.Sid, my_user.User.Sid) } != 0)
 }
 
 unsafe fn utf16_ptr_to_string(ptr: *const u16) -> String {

@@ -30,8 +30,11 @@ pub async fn run_daemon_with_shutdown(
     shutdown_tx: watch::Sender<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> io::Result<()> {
-    // Bind singleton IPC endpoint BEFORE opening SQLite WAL or starting watchers.
+    // R1: Acquire singleton lock FIRST and keep it alive until SQLite WAL shutdown finishes.
+    #[cfg(windows)]
+    let _singleton_lock = crate::security::acquire_singleton_lock(&data_dir)?;
     let pipe_path = endpoint_for_data_dir(&data_dir);
+    // Bind singleton IPC endpoint BEFORE opening SQLite WAL or starting watchers.
     let bound_pipe = bind_pipe_listener(&pipe_path)?;
 
     let logs_dir = data_dir.join("logs");

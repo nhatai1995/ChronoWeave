@@ -67,10 +67,16 @@ pub fn bind_pipe_listener(pipe_path: &str) -> io::Result<BoundPipeListener> {
             initial_server,
         }),
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(5) => {
+            if crate::security::is_pipe_owned_by_current_user(pipe_path).unwrap_or(false) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("daemon pipe already active for current user at {pipe_path}"),
+                ));
+            }
             warn!(
                 pipe = %pipe_path,
                 err = %e,
-                "named pipe singleton bind returned ACCESS_DENIED (existing daemon or squatted pipe holds the endpoint)"
+                "named pipe singleton bind returned ACCESS_DENIED (pipe held by another principal or elevated process)"
             );
             Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
