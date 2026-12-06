@@ -52,7 +52,11 @@ fn test_reverted_detection_with_normalized_rel_path() {
     let ws_id = register_workspace(&mut conn, "d:/projects/demo", Some("main"), 1_000)
         .expect("register_workspace");
 
-    // Case 1 (I4): mixed slashes/dots/case still correlate as same file and trigger REVERTED
+    // Case 1 (I4): mixed slashes/dots (and case on Windows) still correlate as same file and trigger REVERTED
+    #[cfg(windows)]
+    let raw_rel = r".\src\Auth.rs";
+    #[cfg(not(windows))]
+    let raw_rel = r".\src\auth.rs";
     let r1 = record_file_revision(
         &mut conn,
         &NewFileRevision {
@@ -60,7 +64,7 @@ fn test_reverted_detection_with_normalized_rel_path() {
             session_id: None,
             source: "claude-code",
             agent_session_id: Some("s1"),
-            rel_path: r".\src\Auth.rs",
+            rel_path: raw_rel,
             prev_blob_hash: Some("h0"),
             new_blob_hash: Some("h1"),
             lines_added: 3,
@@ -184,6 +188,10 @@ fn test_forget_purges_cas_inside_tx_and_reports_pending_when_wal_busy() {
         .expect("put keep")
         .expect("hash keep");
 
+    #[cfg(windows)]
+    let secret_rel = r"src\Secret_Mod.rs";
+    #[cfg(not(windows))]
+    let secret_rel = r"src\secret_mod.rs";
     record_file_revision(
         &mut conn,
         &NewFileRevision {
@@ -191,7 +199,7 @@ fn test_forget_purges_cas_inside_tx_and_reports_pending_when_wal_busy() {
             session_id: None,
             source: "claude-code",
             agent_session_id: None,
-            rel_path: r"src\Secret_Mod.rs",
+            rel_path: secret_rel,
             prev_blob_hash: Some(&h0),
             new_blob_hash: Some(&h1),
             lines_added: 1,
