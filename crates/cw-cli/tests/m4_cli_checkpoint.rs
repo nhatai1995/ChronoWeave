@@ -197,6 +197,15 @@ fn m31_plugin_install_writes_absolute_binary_paths() {
         ss_cmd.starts_with('"') && !ss_cmd.starts_with("cw "),
         "installed hooks.json must pin absolute cw path, got `{ss_cmd}`"
     );
+    let cw_exe_str = ss_cmd
+        .strip_prefix('"')
+        .and_then(|s| s.split_once('"'))
+        .map(|(p, _)| p)
+        .unwrap();
+    assert!(
+        Path::new(cw_exe_str).is_absolute(),
+        "hooks.json cw path must be absolute: `{cw_exe_str}`"
+    );
     assert!(
         ss_cmd.contains("hook antigravity SessionStart"),
         "unexpected SessionStart command `{ss_cmd}`"
@@ -207,5 +216,34 @@ fn m31_plugin_install_writes_absolute_binary_paths() {
     let mcp_cmd = mcp_val["mcpServers"]["chronoweave"]["command"]
         .as_str()
         .unwrap();
-    assert!(!mcp_cmd.is_empty());
+    assert!(
+        Path::new(mcp_cmd).is_absolute(),
+        "A6: mcp_config.json command must be an absolute path, got `{mcp_cmd}`"
+    );
+
+    // A6 fail-closed check: isolated copy of cw without sibling/PATH chronoweave-mcp refuses unless --allow-bare-mcp.
+    let isolated = TempDir::new().unwrap();
+    let cw_copy = isolated.path().join(
+        Path::new(cw_bin())
+            .file_name()
+            .unwrap(),
+    );
+    fs::copy(cw_bin(), &cw_copy).unwrap();
+    let plugin_dest2 = TempDir::new().unwrap();
+    let fail_out = Command::new(&cw_copy)
+        .current_dir(repo.path())
+        .env("CW_DATA_DIR", data.path())
+        .env("PATH", "")
+        .args(["plugin", "install", "--target", &plugin_dest2.path().to_string_lossy()])
+        .output()
+        .unwrap();
+    assert!(
+        !fail_out.status.success(),
+        "A6: plugin install must fail closed when chronoweave-mcp cannot be resolved to absolute path"
+    );
+    let fail_err = String::from_utf8_lossy(&fail_out.stderr);
+    assert!(
+        fail_err.contains("chronoweave-mcp"),
+        "unexpected A6 failure stderr: {fail_err}"
+    );
 }

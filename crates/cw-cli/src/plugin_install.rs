@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 
 use crate::install::{resolve_cw_exe_command, write_atomic_with_backup};
-use crate::mcp_install::resolve_mcp_exe_path;
+use crate::mcp_install::find_mcp_exe_absolute;
 
 const PLUGIN_JSON: &str = include_str!("../../../plugin/chronoweave/plugin.json");
 const PLUGIN_README: &str = include_str!("../../../plugin/chronoweave/README.md");
@@ -13,14 +13,32 @@ const PLUGIN_SKILL_MD: &str =
 
 const AGY_PLUGIN_MATCHER: &str = "edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|run_command|edit|Edit|Write|MultiEdit|Bash";
 
-pub fn install_plugin(target_dir: Option<&Path>, dry_run: bool) -> Result<(), String> {
+pub fn install_plugin(
+    target_dir: Option<&Path>,
+    dry_run: bool,
+    allow_bare_mcp: bool,
+) -> Result<(), String> {
     let dest = match target_dir {
         Some(dir) => dir.to_path_buf(),
         None => default_plugin_target_dir()?,
     };
 
     let cw_cmd = resolve_cw_exe_command(false)?;
-    let mcp_cmd = resolve_mcp_exe_path();
+    let (mcp_cmd, mcp_is_abs) = match find_mcp_exe_absolute() {
+        Some(abs) => (abs.to_string_lossy().into_owned(), true),
+        None if allow_bare_mcp => {
+            eprintln!(
+                "WARNING: could not resolve absolute path for chronoweave-mcp; falling back to bare `chronoweave-mcp` on PATH."
+            );
+            ("chronoweave-mcp".to_string(), false)
+        }
+        None => {
+            return Err(
+                "cannot resolve absolute path for `chronoweave-mcp`; build/install chronoweave-mcp alongside `cw` (or on PATH), or pass `--allow-bare-mcp`"
+                    .to_string(),
+            );
+        }
+    };
 
     let hooks_val = json!({
         "chronoweave": {
@@ -87,10 +105,17 @@ pub fn install_plugin(target_dir: Option<&Path>, dry_run: bool) -> Result<(), St
         write_atomic_with_backup(&target_file, content.as_bytes())?;
     }
 
-    println!(
-        "Installed ChronoWeave Antigravity plugin (absolute binary paths) into {}",
-        dest.display()
-    );
+    if mcp_is_abs {
+        println!(
+            "Installed ChronoWeave Antigravity plugin (absolute binary paths) into {}",
+            dest.display()
+        );
+    } else {
+        println!(
+            "Installed ChronoWeave Antigravity plugin (WARNING: bare `chronoweave-mcp` command) into {}",
+            dest.display()
+        );
+    }
     Ok(())
 }
 

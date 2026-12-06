@@ -110,7 +110,7 @@ fn user_home_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "could not determine home directory".to_string())
 }
 
-pub(crate) fn resolve_mcp_exe_path() -> String {
+pub(crate) fn find_mcp_exe_absolute() -> Option<PathBuf> {
     let bin_name = if cfg!(windows) {
         "chronoweave-mcp.exe"
     } else {
@@ -119,12 +119,46 @@ pub(crate) fn resolve_mcp_exe_path() -> String {
     if let Ok(cur) = std::env::current_exe() {
         if let Some(dir) = cur.parent() {
             let sibling = dir.join(bin_name);
-            if sibling.exists() {
-                return dunce::simplified(&sibling).to_string_lossy().into_owned();
+            if sibling.is_file() {
+                let abs = dunce::canonicalize(&sibling).unwrap_or(sibling);
+                if abs.is_absolute() {
+                    return Some(dunce::simplified(&abs).to_path_buf());
+                }
+            }
+            if dir.file_name().is_some_and(|n| n == "deps") {
+                if let Some(up) = dir.parent() {
+                    let parent_bin = up.join(bin_name);
+                    if parent_bin.is_file() {
+                        let abs = dunce::canonicalize(&parent_bin).unwrap_or(parent_bin);
+                        if abs.is_absolute() {
+                            return Some(dunce::simplified(&abs).to_path_buf());
+                        }
+                    }
+                }
             }
         }
     }
-    "chronoweave-mcp".to_string()
+    if let Some(path_env) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let cand = dir.join(bin_name);
+            if cand.is_file() {
+                let abs = dunce::canonicalize(&cand).unwrap_or(cand);
+                if abs.is_absolute() {
+                    return Some(dunce::simplified(&abs).to_path_buf());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_mcp_exe_path() -> String {
+    find_mcp_exe_absolute()
+        .map(|p| dunce::simplified(&p).to_string_lossy().into_owned())
+        .unwrap_or_else(|| "chronoweave-mcp".to_string())
 }
 
 fn root_string(path: &Path) -> String {

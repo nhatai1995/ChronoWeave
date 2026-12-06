@@ -446,20 +446,19 @@ pub fn spawn_daemon_hidden(dir: &Path) -> Result<DaemonResponse, String> {
         .ok_or_else(|| "chronoweave-daemon binary not found alongside cw".to_string())?;
 
     #[cfg(windows)]
-    spawn_detached_zero_handles(&bin, dir)?;
+    let proc_guard = spawn_detached_zero_handles(&bin, dir)?;
 
     #[cfg(not(windows))]
-    {
+    let mut child = {
         let mut cmd = Command::new(&bin);
         cmd.arg("--data-dir")
             .arg(dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let _child = cmd
-            .spawn()
-            .map_err(|e| format!("failed launching {}: {e}", bin.display()))?;
-    }
+        cmd.spawn()
+            .map_err(|e| format!("failed launching {}: {e}", bin.display()))?
+    };
 
     let deadline = Instant::now() + Duration::from_millis(3000);
     while Instant::now() < deadline {
@@ -473,6 +472,35 @@ pub fn spawn_daemon_hidden(dir: &Path) -> Result<DaemonResponse, String> {
             }
             _ => {}
         }
+
+        #[cfg(windows)]
+        let exited = check_proc_exited(&proc_guard);
+        #[cfg(not(windows))]
+        let exited = child
+            .try_wait()
+            .ok()
+            .flatten()
+            .map(|st| st.code().unwrap_or(1) as u32);
+
+        if let Some(exit_code) = exited {
+            if exit_code == 0 {
+                if let Ok(resp) = send_daemon_request_detailed(dir, &DaemonRequest::Ping, 200) {
+                    if resp.ok {
+                        warn_if_version_mismatch(&resp);
+                        return Ok(resp);
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+            let detail = read_latest_daemon_error_line(dir)
+                .map(|line| format!(" ({line})"))
+                .unwrap_or_default();
+            return Err(format!(
+                "chronoweave-daemon exited early with exit code {exit_code}{detail}; check logs in {}",
+                dir.join("logs").display()
+            ));
+        }
+
         thread::sleep(Duration::from_millis(50));
     }
 
@@ -480,6 +508,51 @@ pub fn spawn_daemon_hidden(dir: &Path) -> Result<DaemonResponse, String> {
         "timed out waiting for chronoweave-daemon pipe at {}",
         pipe_full_path(dir)
     ))
+}
+
+#[cfg(windows)]
+fn check_proc_exited(guard: &ProcHandleGuard) -> Option<u32> {
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+
+    let wait_res = unsafe { WaitForSingleObject(guard.0, 0) };
+    if wait_res != WAIT_OBJECT_0 {
+        return None;
+    }
+    let mut exit_code = 1u32;
+    let ok = unsafe { GetExitCodeProcess(guard.0, &mut exit_code) };
+    if ok != 0 {
+        Some(exit_code)
+    } else {
+        Some(1)
+    }
+}
+
+fn read_latest_daemon_error_line(dir: &Path) -> Option<String> {
+    let logs_dir = dir.join("logs");
+    let newest = fs::read_dir(&logs_dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .filter_map(|e| {
+            let mtime = e.metadata().ok()?.modified().ok()?;
+            Some((mtime, e.path()))
+        })
+        .max_by_key(|(mtime, _)| *mtime)?
+        .1;
+
+    let raw = fs::read_to_string(newest).ok()?;
+    let line = raw
+        .lines()
+        .rev()
+        .find(|l| l.contains(" ERROR ") || l.contains("error:"))?;
+    let trimmed = line.trim();
+    if trimmed.chars().count() > 240 {
+        let truncated: String = trimmed.chars().take(240).collect();
+        Some(format!("{truncated}..."))
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 fn warn_if_version_mismatch(resp: &DaemonResponse) {
@@ -500,7 +573,7 @@ fn warn_if_version_mismatch(resp: &DaemonResponse) {
 }
 
 #[cfg(windows)]
-fn spawn_detached_zero_handles(bin: &Path, data_dir: &Path) -> Result<(), String> {
+fn spawn_detached_zero_handles(bin: &Path, data_dir: &Path) -> Result<ProcHandleGuard, String> {
     use std::ptr;
 
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -541,14 +614,11 @@ fn spawn_detached_zero_handles(bin: &Path, data_dir: &Path) -> Result<(), String
         ));
     }
     unsafe {
-        if !pi.hProcess.is_null() {
-            CloseHandle(pi.hProcess);
-        }
         if !pi.hThread.is_null() {
             CloseHandle(pi.hThread);
         }
     }
-    Ok(())
+    Ok(ProcHandleGuard(pi.hProcess))
 }
 
 #[cfg(windows)]
@@ -658,6 +728,9 @@ pub fn cmd_daemon_stop() -> Result<(), String> {
     {
         match send_stop_with_proc_handle(&dir, 1500) {
             Ok((resp, server_pid, proc_handle)) => {
+                if !resp.ok {
+                    return Err(format!("daemon rejected stop request: {}", resp.message));
+                }
                 let pid = if server_pid != 0 {
                     server_pid
                 } else {
@@ -688,6 +761,9 @@ pub fn cmd_daemon_stop() -> Result<(), String> {
     {
         match send_daemon_request_detailed(&dir, &DaemonRequest::Stop, 1500) {
             Ok(resp) => {
+                if !resp.ok {
+                    return Err(format!("daemon rejected stop request: {}", resp.message));
+                }
                 let pid = resp.pid.unwrap_or(0);
                 poll_pipe_until_stopped(&dir, pid, 5000)?;
                 println!("Stopped chronoweave-daemon cleanly (pid={pid}).");
@@ -715,6 +791,12 @@ mod tests {
     #[test]
     fn wait_for_pid_exit_rejects_zero_and_waits_for_child_process() {
         assert!(wait_for_pid_exit(0, 100).is_err());
+
+        let self_timeout = wait_for_pid_exit(std::process::id(), 50).unwrap_err();
+        assert!(
+            self_timeout.contains("timed out"),
+            "expected timeout message for active PID, got: {self_timeout}"
+        );
 
         let mut child = std::process::Command::new("cmd")
             .args(["/c", "exit", "0"])

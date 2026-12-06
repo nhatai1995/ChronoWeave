@@ -1,6 +1,10 @@
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static INSTALL_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 use cw_core::config::CliOverrides;
 use cw_core::db::forget_since;
@@ -360,18 +364,32 @@ pub(crate) fn write_atomic_with_backup(target: &Path, bytes: &[u8]) -> Result<()
         }
     }
 
-    let tmp_path = parent.join(format!(".cw-tmp-{}", std::process::id()));
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_path)
-            .map_err(|e| format!("open temp file failed: {e}"))?;
-        f.write_all(bytes)
-            .map_err(|e| format!("write temp file failed: {e}"))?;
-        f.sync_all().map_err(|e| format!("sync temp file failed: {e}"))?;
-    }
+    let mut attempt = 0u32;
+    let tmp_path = loop {
+        let seq = INSTALL_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = parent.join(format!(".cw-tmp-{}-{seq}-{nanos}.tmp", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(bytes) {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(format!("write temp file failed: {e}"));
+                }
+                if let Err(e) = f.sync_all() {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(format!("sync temp file failed: {e}"));
+                }
+                break candidate;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 8 => {
+                attempt += 1;
+            }
+            Err(e) => return Err(format!("open temp file failed: {e}")),
+        }
+    };
 
     fs::rename(&tmp_path, target).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);

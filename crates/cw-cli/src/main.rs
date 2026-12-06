@@ -208,6 +208,8 @@ enum PluginAction {
         target: Option<PathBuf>,
         #[arg(long)]
         dry_run: bool,
+        #[arg(long)]
+        allow_bare_mcp: bool,
     },
 }
 
@@ -269,9 +271,15 @@ fn main() {
             )),
         },
         Commands::Plugin { action } => match action {
-            PluginAction::Install { target, dry_run } => {
-                run_unit(plugin_install::install_plugin(target.as_deref(), dry_run))
-            }
+            PluginAction::Install {
+                target,
+                dry_run,
+                allow_bare_mcp,
+            } => run_unit(plugin_install::install_plugin(
+                target.as_deref(),
+                dry_run,
+                allow_bare_mcp,
+            )),
         },
         Commands::Run { no_checkpoint, cmd } => {
             run_cmd::execute_run(&cmd, no_checkpoint, &overrides)

@@ -367,3 +367,47 @@ fn daemon_start_status_gc_live_powershell_hook_and_stop() {
     let status_after = run_cw(repo.path(), data.path(), &["daemon", "status"]);
     assert!(String::from_utf8_lossy(&status_after.stdout).contains("status=stopped"));
 }
+
+#[cfg(windows)]
+#[test]
+fn a3_daemon_start_reports_early_exit_when_lock_held() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::Instant;
+
+    if !daemon_bin_available() {
+        eprintln!("skipping A3 daemon start test because chronoweave-daemon binary is not built next to cw");
+        return;
+    }
+
+    let data = TempDir::new().unwrap();
+    let repo = TempDir::new().unwrap();
+    init_temp_git_repo(repo.path());
+
+    let _lock_holder = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(data.path().join("daemon.lock"))
+        .unwrap();
+
+    let started = Instant::now();
+    let out = run_cw(repo.path(), data.path(), &["daemon", "start"]);
+    let elapsed = started.elapsed();
+
+    assert!(!out.status.success(), "cw daemon start must fail when lock held without live daemon");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("exited early") && stderr.contains("logs"),
+        "A3: expected early-exit diagnostic pointing to logs, got stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("timed out waiting for chronoweave-daemon pipe"),
+        "A3: must not misreport early crash as pipe timeout: {stderr}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(2500),
+        "A3: expected fail-fast < 2.5s instead of 3s pipe timeout, took {elapsed:?}"
+    );
+}
