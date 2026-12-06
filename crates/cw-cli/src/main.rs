@@ -47,8 +47,32 @@ enum Commands {
     },
     /// Executes a command while teeing stdout/stderr and recording causal links.
     Run {
+        #[arg(long)]
+        no_checkpoint: bool,
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
+    },
+    /// Saves or lists lossless working-tree checkpoints in Private CAS.
+    Checkpoint {
+        label: Option<String>,
+        #[arg(long)]
+        list: bool,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// Restores working-tree files from a recorded checkpoint.
+    Rollback {
+        target: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        no_safety_backup: bool,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
     },
     /// Compiles and prints the current Work Capsule to stdout.
     Capsule {
@@ -224,7 +248,35 @@ fn main() {
                 workspace.as_deref(),
             )),
         },
-        Commands::Run { cmd } => run_cmd::execute_run(&cmd, &overrides),
+        Commands::Run { no_checkpoint, cmd } => {
+            run_cmd::execute_run(&cmd, no_checkpoint, &overrides)
+        }
+        Commands::Checkpoint {
+            label,
+            list,
+            limit,
+            workspace,
+        } => run_unit(commands::cmd_checkpoint(
+            label.as_deref(),
+            list,
+            limit,
+            workspace.as_deref(),
+            &overrides,
+        )),
+        Commands::Rollback {
+            target,
+            dry_run,
+            force,
+            no_safety_backup,
+            workspace,
+        } => run_unit(commands::cmd_rollback(
+            target.as_deref(),
+            dry_run,
+            force,
+            no_safety_backup,
+            workspace.as_deref(),
+            &overrides,
+        )),
         Commands::Capsule {
             tokens,
             workspace,
@@ -305,7 +357,7 @@ fn main() {
             &overrides,
         )),
         Commands::Version => {
-            println!("cw 0.1.0 (m3)");
+            println!("cw 0.1.0 (m4)");
             0
         }
     };

@@ -1,6 +1,9 @@
 use std::fs;
 use std::path::Path;
 
+use cw_core::checkpoint::{
+    create_checkpoint, list_checkpoints, rollback_checkpoint, RollbackOptions,
+};
 use cw_core::compiler::{compile_capsule, estimate_tokens, CompileOptions};
 use cw_core::config::{data_dir, CliOverrides, CwConfig};
 use cw_core::db::{forget_by_path, forget_since, register_workspace};
@@ -128,6 +131,106 @@ pub fn cmd_handoff(
     )
     .map_err(|e| format!("save handoff failed: {e}"))?;
     println!("Saved handoff #{id} for {}", ctx.workspace_root.display());
+    Ok(())
+}
+
+pub fn cmd_checkpoint(
+    label: Option<&str>,
+    list: bool,
+    limit: usize,
+    workspace: Option<&Path>,
+    overrides: &CliOverrides,
+) -> Result<(), String> {
+    if list {
+        let ctx = open_workspace_ctx(workspace, overrides)?;
+        let ws = require_registered_workspace(&ctx)?;
+        let items = list_checkpoints(&ctx.conn, ws.id, limit)
+            .map_err(|e| format!("list checkpoints failed: {e}"))?;
+        if items.is_empty() {
+            println!("No checkpoints recorded for {}.", ctx.workspace_root.display());
+            return Ok(());
+        }
+        for cp in items {
+            println!(
+                "#{}  label={}  manifest={}  created_at={}",
+                cp.id, cp.label, cp.manifest_hash, cp.created_at
+            );
+        }
+        return Ok(());
+    }
+
+    let mut ctx = open_workspace_ctx(workspace, overrides)?;
+    let ws = require_registered_workspace(&ctx)?;
+    let eff_label = label.unwrap_or("manual");
+    let report = create_checkpoint(
+        &mut ctx.conn,
+        &ctx.cas,
+        ws.id,
+        &ctx.workspace_root,
+        eff_label,
+        now_ms(),
+    )
+    .map_err(|e| format!("create checkpoint failed: {e}"))?;
+
+    println!(
+        "Created checkpoint #{} (label={}, files={}, skipped={}, manifest={})",
+        report.id, report.label, report.file_count, report.skipped_files, report.manifest_hash
+    );
+    Ok(())
+}
+
+pub fn cmd_rollback(
+    target: Option<&str>,
+    dry_run: bool,
+    force: bool,
+    no_safety_backup: bool,
+    workspace: Option<&Path>,
+    overrides: &CliOverrides,
+) -> Result<(), String> {
+    let mut ctx = open_workspace_ctx(workspace, overrides)?;
+    let ws = require_registered_workspace(&ctx)?;
+    let opts = RollbackOptions {
+        dry_run,
+        force,
+        create_safety_checkpoint: !no_safety_backup,
+    };
+    let report = rollback_checkpoint(
+        &mut ctx.conn,
+        &ctx.cas,
+        ws.id,
+        &ctx.workspace_root,
+        target,
+        &opts,
+        now_ms(),
+    )
+    .map_err(|e| format!("rollback failed: {e}"))?;
+
+    let prefix = if report.dry_run { "[dry-run] " } else { "" };
+    println!(
+        "{prefix}Rollback target: checkpoint #{} ({}) | restored={} reset_to_head={} deleted={} untouched_untracked={} safety_backup={}",
+        report.checkpoint_id,
+        report.label,
+        report.restored_files.len(),
+        report.reset_to_head_files.len(),
+        report.deleted_files.len(),
+        report.untouched_untracked_files.len(),
+        report
+            .safety_checkpoint_id
+            .map(|id| format!("#{id}"))
+            .unwrap_or_else(|| "none".to_string()),
+    );
+    for p in &report.restored_files {
+        println!("  restore: {p}");
+    }
+    for p in &report.reset_to_head_files {
+        println!("  reset_head: {p}");
+    }
+    for p in &report.deleted_files {
+        println!("  delete: {p}");
+    }
+    for p in &report.untouched_untracked_files {
+        println!("  untouched_untracked (pass --force to delete): {p}");
+    }
     Ok(())
 }
 

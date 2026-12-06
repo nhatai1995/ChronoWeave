@@ -4,8 +4,10 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use cw_core::checkpoint::create_checkpoint;
 use cw_core::config::CliOverrides;
 use cw_core::graph::{find_workspace, record_command_run, upsert_session, NewCommandRun};
+use cw_core::redactor::SecretRedactor;
 
 use crate::common::{
     capture_dirty_delta, now_ms, open_workspace_ctx, refresh_branch_if_present, snapshot_dirty_map,
@@ -72,7 +74,7 @@ impl HeadTailCapture {
     }
 }
 
-pub fn execute_run(cmd_args: &[String], overrides: &CliOverrides) -> i32 {
+pub fn execute_run(cmd_args: &[String], no_checkpoint: bool, overrides: &CliOverrides) -> i32 {
     if cmd_args.is_empty() {
         eprintln!("cw run: missing command after `--`");
         return 2;
@@ -88,6 +90,27 @@ pub fn execute_run(cmd_args: &[String], overrides: &CliOverrides) -> i32 {
         (Some(ctx), Some(_)) => snapshot_dirty_map(&ctx.workspace_root),
         _ => HashMap::new(),
     };
+
+    if !no_checkpoint {
+        if let (Some(ref mut ctx), Some(ws)) = (&mut ctx_opt, ws_active.as_ref()) {
+            if !dirty_before.is_empty() {
+                let raw_cmd = cmd_args.join(" ");
+                let redacted = SecretRedactor::global().redact(&raw_cmd).text;
+                let short: String = redacted.chars().take(60).collect();
+                let label = format!("auto:cw-run:{short}");
+                if let Err(e) = create_checkpoint(
+                    &mut ctx.conn,
+                    &ctx.cas,
+                    ws.id,
+                    &ctx.workspace_root,
+                    &label,
+                    now_ms(),
+                ) {
+                    eprintln!("cw run: auto-checkpoint skipped: {e}");
+                }
+            }
+        }
+    }
 
     let started_at = now_ms();
     let mut child = match Command::new(&cmd_args[0])
