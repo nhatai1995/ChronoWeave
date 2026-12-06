@@ -9,7 +9,6 @@ name = "chronoweave-mcp"
 path = "src/main.rs"
 
 [dependencies]
-blake3 = "1"
 clap = { version = "4", features = ["derive"] }
 cw-core = { path = "../cw-core" }
 dunce = "1"

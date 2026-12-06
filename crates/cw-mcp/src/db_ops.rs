@@ -1,23 +1,24 @@
-use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cw_core::cas::CasStore;
-use cw_core::compiler::{compile_capsule, wrap_untrusted, CompileOptions};
+use cw_core::cas::{is_sensitive_path, CasStore};
+use cw_core::compiler::{compile_capsule, generate_nonce, wrap_untrusted, CompileOptions};
 use cw_core::config::{data_dir, CliOverrides, CwConfig};
-use cw_core::db::{init_db, normalize_rel_path, open_db_with_timeout, search_memory};
-use cw_core::git::{find_git_root, normalize_path};
+use cw_core::db::{init_db, open_db_readonly, open_db_with_timeout, search_memory};
+use cw_core::git::{find_git_root, normalize_path, resolve_safe_workspace_rel_path};
 use cw_core::graph::{
     compute_unified_diff, find_workspace, save_handoff, WorkspaceInfo,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 
-static MCP_NONCE_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_HANDOFF_GOAL_CHARS: usize = 500;
+const MAX_HANDOFF_TEXT_CHARS: usize = 4000;
 
 #[derive(Debug, Clone)]
 pub struct McpConfig {
     pub default_workspace: Option<PathBuf>,
     pub overrides: CliOverrides,
+    pub allow_all_workspaces: bool,
 }
 
 pub struct McpContext {
@@ -33,17 +34,30 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn next_nonce(ts: i64) -> String {
-    let seq = MCP_NONCE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let seed = format!("mcp:{ts}:{}:{seq}", std::process::id());
-    blake3::hash(seed.as_bytes()).to_hex()[..12].to_string()
-}
-
-pub fn open_ctx(mcp_cfg: &McpConfig) -> Result<McpContext, String> {
+/// Opens an existing `graph.db` strictly `READ_ONLY` (`C1`: never creates DB, never acquires write lock).
+pub fn open_ctx_readonly(mcp_cfg: &McpConfig) -> Result<McpContext, String> {
     let dir = data_dir().map_err(|e| format!("data_dir error: {e}"))?;
+    let db_path = dir.join("graph.db");
+    if !db_path.exists() {
+        return Err("ChronoWeave database is not initialized yet; run `cw init` first".to_string());
+    }
     let cfg =
         CwConfig::load_default(&mcp_cfg.overrides).map_err(|e| format!("config error: {e}"))?;
+    let conn = open_db_readonly(&db_path, cfg.busy_timeout_ms)
+        .map_err(|e| format!("open db readonly error: {e}"))?;
+    let cas = CasStore::new(dir.join("objects"), cfg.max_file_bytes);
+    Ok(McpContext { cfg, conn, cas })
+}
+
+/// Opens an existing `graph.db` read-write (used ONLY by `save_session_handoff`).
+pub fn open_ctx_rw(mcp_cfg: &McpConfig) -> Result<McpContext, String> {
+    let dir = data_dir().map_err(|e| format!("data_dir error: {e}"))?;
     let db_path = dir.join("graph.db");
+    if !db_path.exists() {
+        return Err("ChronoWeave database is not initialized yet; run `cw init` first".to_string());
+    }
+    let cfg =
+        CwConfig::load_default(&mcp_cfg.overrides).map_err(|e| format!("config error: {e}"))?;
     let mut conn = open_db_with_timeout(&db_path, cfg.busy_timeout_ms)
         .map_err(|e| format!("open db error: {e}"))?;
     init_db(&mut conn).map_err(|e| format!("init db error: {e}"))?;
@@ -65,8 +79,7 @@ pub fn resolve_workspace(
     let canonical = dunce::canonicalize(&raw_path)
         .map_err(|e| format!("invalid workspace path `{}`: {e}", raw_path.display()))?;
     let root = find_git_root(&canonical).unwrap_or(canonical);
-    let norm = normalize_path(&root)
-        .map_err(|e| format!("normalize workspace error: {e}"))?;
+    let norm = normalize_path(&root).map_err(|e| format!("normalize workspace error: {e}"))?;
     Ok((root, norm))
 }
 
@@ -81,106 +94,16 @@ fn require_ws(ctx: &McpContext, root: &Path, norm_root: &str) -> Result<Workspac
         })
 }
 
-/// Validates that `raw_path` resolves strictly inside `workspace_root` and returns a normalized
-/// workspace-relative path, rejecting path traversal outside the workspace.
-pub fn safe_rel_path(workspace_root: &Path, raw_path: &str) -> Option<String> {
-    let trimmed = raw_path.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    let norm_ws = normalize_path(workspace_root).ok()?;
-    let candidate = Path::new(trimmed);
-
-    if candidate.is_absolute() {
-        let resolved = if candidate.exists() {
-            dunce::canonicalize(candidate).ok()?
-        } else {
-            let parent = candidate.parent()?;
-            let name = candidate.file_name()?;
-            if parent.exists() {
-                dunce::canonicalize(parent).ok()?.join(name)
-            } else {
-                candidate.to_path_buf()
-            }
-        };
-        let resolved_norm = normalize_lexical_path(&resolved);
-        let ws_prefix = format!("{}/", norm_ws.replace('\\', "/").trim_end_matches('/'));
-        let res_fwd = resolved_norm.replace('\\', "/");
-        let rel = if cfg!(windows) {
-            let low_res = res_fwd.to_ascii_lowercase();
-            let low_ws = ws_prefix.to_ascii_lowercase();
-            if low_res.starts_with(&low_ws) {
-                &res_fwd[low_ws.len()..]
-            } else {
-                return None;
-            }
-        } else {
-            res_fwd.strip_prefix(&ws_prefix)?
-        };
-        let norm = normalize_rel_path(rel);
-        if norm.is_empty() {
-            None
-        } else {
-            Some(norm)
-        }
-    } else {
-        let mut depth: i32 = 0;
-        for comp in candidate.components() {
-            match comp {
-                Component::ParentDir => {
-                    depth -= 1;
-                    if depth < 0 {
-                        return None;
-                    }
-                }
-                Component::Normal(_) => depth += 1,
-                Component::CurDir => {}
-                Component::RootDir | Component::Prefix(_) => return None,
-            }
-        }
-        let joined = workspace_root.join(candidate);
-        if joined.exists() {
-            let canon = normalize_path(&joined).ok()?;
-            let ws_slash = norm_ws.replace('\\', "/");
-            let c_slash = canon.replace('\\', "/");
-            if !c_slash.starts_with(&format!("{}/", ws_slash.trim_end_matches('/'))) {
-                return None;
-            }
-        }
-        let norm = normalize_rel_path(trimmed);
-        if norm.is_empty() {
-            None
-        } else {
-            Some(norm)
-        }
-    }
-}
-
-fn normalize_lexical_path(path: &Path) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => parts.push(p.as_os_str().to_string_lossy().into_owned()),
-            Component::RootDir | Component::CurDir => {}
-            Component::ParentDir => {
-                let _ = parts.pop();
-            }
-            Component::Normal(n) => parts.push(n.to_string_lossy().into_owned()),
-        }
-    }
-    parts.join("/")
-}
-
 pub fn op_get_work_capsule(
     mcp_cfg: &McpConfig,
     workspace_path: Option<&str>,
-    max_tokens: Option<usize>,
+    max_tokens: Option<u32>,
 ) -> Result<String, String> {
-    let ctx = open_ctx(mcp_cfg)?;
+    let ctx = open_ctx_readonly(mcp_cfg)?;
     let (root, norm) = resolve_workspace(mcp_cfg, workspace_path)?;
     let ws = require_ws(&ctx, &root, &norm)?;
     let budget = max_tokens
+        .map(|v| v as usize)
         .unwrap_or(ctx.cfg.default_capsule_tokens)
         .clamp(200, 4000);
     compile_capsule(
@@ -202,14 +125,13 @@ type FailureRow = (i64, String, Option<i32>, String, Option<String>, i64);
 pub fn op_get_recent_failures(
     mcp_cfg: &McpConfig,
     workspace_path: Option<&str>,
-    limit: Option<usize>,
+    limit: Option<u32>,
 ) -> Result<String, String> {
-    let ctx = open_ctx(mcp_cfg)?;
+    let ctx = open_ctx_readonly(mcp_cfg)?;
     let (root, norm) = resolve_workspace(mcp_cfg, workspace_path)?;
     let ws = require_ws(&ctx, &root, &norm)?;
-    let safe_limit = limit.unwrap_or(5).clamp(1, 20) as i64;
-    let ts = now_ms();
-    let nonce = next_nonce(ts);
+    let safe_limit = limit.map(|v| v as usize).unwrap_or(5).clamp(1, 20) as i64;
+    let nonce = generate_nonce();
 
     let rows: Vec<FailureRow> = {
         let mut stmt = ctx
@@ -263,10 +185,7 @@ pub fn op_get_recent_failures(
     }
 
     let wrapped = wrap_untrusted("extracted_errors", &nonce, &entries.join("\n\n"));
-    Ok(format!(
-        "## Recent Failures ({})\n{wrapped}",
-        ws.root_path
-    ))
+    Ok(format!("## Recent Failures\n{wrapped}"))
 }
 
 fn query_linked_files(
@@ -309,20 +228,25 @@ pub fn op_trace_file_history(
     mcp_cfg: &McpConfig,
     file_path: &str,
     workspace_path: Option<&str>,
-    limit: Option<usize>,
+    limit: Option<u32>,
 ) -> Result<String, String> {
-    let ctx = open_ctx(mcp_cfg)?;
+    let ctx = open_ctx_readonly(mcp_cfg)?;
     let (root, norm) = resolve_workspace(mcp_cfg, workspace_path)?;
     let ws = require_ws(&ctx, &root, &norm)?;
-    let rel_path = safe_rel_path(&root, file_path).ok_or_else(|| {
+    let rel_path = resolve_safe_workspace_rel_path(&root, file_path).ok_or_else(|| {
         format!(
-            "rejected file_path `{file_path}`: must stay inside workspace `{}`",
+            "rejected file_path `{file_path}`: must stay inside workspace `{}` (no symlinks/ADS/escapes)",
             root.display()
         )
     })?;
-    let safe_limit = limit.unwrap_or(3).clamp(1, 20) as i64;
-    let ts = now_ms();
-    let nonce = next_nonce(ts);
+    if is_sensitive_path(&rel_path) {
+        return Err(format!(
+            "rejected file_path `{rel_path}`: sensitive paths are excluded by ChronoWeave security policy"
+        ));
+    }
+
+    let safe_limit = limit.map(|v| v as usize).unwrap_or(3).clamp(1, 20) as i64;
+    let nonce = generate_nonce();
 
     let revs: Vec<RevRow> = {
         let mut stmt = ctx
@@ -356,7 +280,7 @@ pub fn op_trace_file_history(
     };
 
     if revs.is_empty() {
-        return Ok(format!("No recorded history for `{rel_path}` in `{}`.", ws.root_path));
+        return Ok(format!("No recorded history for `{rel_path}`."));
     }
 
     let mut sections = Vec::new();
@@ -417,20 +341,20 @@ pub fn op_search_causal_memory(
     mcp_cfg: &McpConfig,
     keyword: &str,
     workspace_path: Option<&str>,
-    since_hours: Option<u64>,
+    since_hours: Option<u32>,
 ) -> Result<String, String> {
     let trimmed = keyword.trim();
     if trimmed.is_empty() {
         return Err("keyword must not be empty".to_string());
     }
-    let ctx = open_ctx(mcp_cfg)?;
+    let ctx = open_ctx_readonly(mcp_cfg)?;
     let (root, norm) = resolve_workspace(mcp_cfg, workspace_path)?;
     let ws = require_ws(&ctx, &root, &norm)?;
 
-    let hours = since_hours.unwrap_or(48).clamp(1, 2160) as i64;
+    let hours = since_hours.map(|v| v as i64).unwrap_or(48).clamp(1, 2160);
     let ts = now_ms();
     let cutoff = ts.saturating_sub(hours * 3_600_000);
-    let nonce = next_nonce(ts);
+    let nonce = generate_nonce();
 
     let hits = search_memory(&ctx.conn, ws.id, trimmed, 25)
         .map_err(|e| format!("search_memory failed: {e}"))?;
@@ -482,10 +406,29 @@ pub fn op_save_session_handoff(
     next_steps: &str,
     workspace_path: Option<&str>,
 ) -> Result<String, String> {
-    if goal.trim().is_empty() {
+    let goal_t = goal.trim();
+    let status_t = status.trim();
+    let next_t = next_steps.trim();
+    if goal_t.is_empty() {
         return Err("goal must not be empty".to_string());
     }
-    let mut ctx = open_ctx(mcp_cfg)?;
+    if goal_t.chars().count() > MAX_HANDOFF_GOAL_CHARS {
+        return Err(format!(
+            "goal exceeds maximum length of {MAX_HANDOFF_GOAL_CHARS} characters"
+        ));
+    }
+    if status_t.chars().count() > MAX_HANDOFF_TEXT_CHARS {
+        return Err(format!(
+            "status exceeds maximum length of {MAX_HANDOFF_TEXT_CHARS} characters"
+        ));
+    }
+    if next_t.chars().count() > MAX_HANDOFF_TEXT_CHARS {
+        return Err(format!(
+            "next_steps exceeds maximum length of {MAX_HANDOFF_TEXT_CHARS} characters"
+        ));
+    }
+
+    let mut ctx = open_ctx_rw(mcp_cfg)?;
     let (root, norm) = resolve_workspace(mcp_cfg, workspace_path)?;
     let ws = require_ws(&ctx, &root, &norm)?;
 
@@ -494,21 +437,46 @@ pub fn op_save_session_handoff(
         ws.id,
         ws.current_branch.as_deref(),
         "agent",
-        goal.trim(),
-        status.trim(),
-        next_steps.trim(),
+        goal_t,
+        status_t,
+        next_t,
         now_ms(),
     )
     .map_err(|e| format!("save_handoff failed: {e}"))?;
 
-    Ok(format!(
-        "Saved agent handoff #{id} for workspace `{}`.",
-        ws.root_path
-    ))
+    Ok(format!("Saved agent handoff #{id} for workspace."))
 }
 
-pub fn op_list_workspaces(mcp_cfg: &McpConfig) -> Result<Vec<(i64, String, Option<String>)>, String> {
-    let ctx = open_ctx(mcp_cfg)?;
+pub type WorkspaceRow = (i64, String, Option<String>);
+pub type WorkspaceList = (Option<i64>, Vec<WorkspaceRow>);
+
+/// Lists exposed workspaces for MCP Resources (`M2`: scoped to active workspace unless `--allow-all-workspaces`).
+pub fn op_list_workspaces(mcp_cfg: &McpConfig) -> Result<WorkspaceList, String> {
+    let ctx = open_ctx_readonly(mcp_cfg)?;
+    let current_norm = resolve_workspace(mcp_cfg, None).ok().map(|(_, n)| n);
+    let current_ws_id = match current_norm {
+        Some(ref norm) => find_workspace(&ctx.conn, norm)
+            .map_err(|e| e.to_string())?
+            .map(|w| w.id),
+        None => None,
+    };
+
+    if !mcp_cfg.allow_all_workspaces {
+        let Some(ws_id) = current_ws_id else {
+            return Ok((None, Vec::new()));
+        };
+        let row: Option<(i64, String, Option<String>)> = ctx
+            .conn
+            .query_row(
+                "SELECT id, root_path, current_branch FROM workspaces WHERE id = ?1",
+                params![ws_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        return Ok((Some(ws_id), row.into_iter().collect()));
+    }
+
     let mut stmt = ctx
         .conn
         .prepare("SELECT id, root_path, current_branch FROM workspaces ORDER BY id ASC")
@@ -518,11 +486,23 @@ pub fn op_list_workspaces(mcp_cfg: &McpConfig) -> Result<Vec<(i64, String, Optio
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
-    Ok(rows)
+    Ok((current_ws_id, rows))
 }
 
 pub fn op_read_capsule_by_id(mcp_cfg: &McpConfig, ws_id: i64) -> Result<String, String> {
-    let ctx = open_ctx(mcp_cfg)?;
+    let ctx = open_ctx_readonly(mcp_cfg)?;
+    if !mcp_cfg.allow_all_workspaces {
+        let (_, norm) = resolve_workspace(mcp_cfg, None)?;
+        let active_ws = find_workspace(&ctx.conn, &norm)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "active workspace is not initialized".to_string())?;
+        if active_ws.id != ws_id {
+            return Err(format!(
+                "workspace #{ws_id} is outside current workspace scope (pass --allow-all-workspaces to enable cross-workspace reads)"
+            ));
+        }
+    }
+
     let exists: i64 = ctx
         .conn
         .query_row(

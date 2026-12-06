@@ -122,6 +122,8 @@ fn chronoweave_mcp_stdio_tools_resources_prompts_and_clean_stdout() {
         },
     )
     .unwrap();
+    // Register a second workspace to test M2 resource isolation
+    let other_ws_id = register_workspace(&mut conn, "d:/other/secret-project", Some("main"), 1000).unwrap();
     drop(conn);
 
     let mut child = Command::new(mcp_bin())
@@ -138,7 +140,7 @@ fn chronoweave_mcp_stdio_tools_resources_prompts_and_clean_stdout() {
     let stdout = child.stdout.take().unwrap();
     let mut reader = BufReader::new(stdout);
 
-    // 1. initialize -> notifications/initialized
+    // 1. initialize -> notifications/initialized (check serverInfo.name == "chronoweave-mcp")
     let init_resp = send_req(
         &mut stdin,
         &mut reader,
@@ -154,6 +156,7 @@ fn chronoweave_mcp_stdio_tools_resources_prompts_and_clean_stdout() {
         }),
     );
     assert!(init_resp.get("result").is_some(), "init failed: {init_resp}");
+    assert_eq!(init_resp["result"]["serverInfo"]["name"], "chronoweave-mcp");
 
     writeln!(
         stdin,
@@ -397,6 +400,60 @@ fn chronoweave_mcp_stdio_tools_resources_prompts_and_clean_stdout() {
         .as_str()
         .unwrap()
         .contains("save_session_handoff"));
+
+    let tools = tools_resp["result"]["tools"].as_array().unwrap();
+    let cap_tool = tools.iter().find(|t| t["name"] == "get_work_capsule").unwrap();
+    assert_eq!(cap_tool["annotations"]["readOnlyHint"], json!(true));
+    let handoff_tool = tools.iter().find(|t| t["name"] == "save_session_handoff").unwrap();
+    assert_eq!(handoff_tool["annotations"]["readOnlyHint"], json!(false));
+
+    // Lenient SLM deserialization: string "5" accepted for integer limit
+    let fail_str_limit = send_req(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": { "name": "get_recent_failures", "arguments": { "limit": "5" } }
+        }),
+    );
+    assert_ne!(fail_str_limit["result"]["isError"], json!(true));
+
+    // M3: reject oversized handoff (> 500 chars goal)
+    let huge_goal = "g".repeat(501);
+    let oversized_handoff = send_req(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 17,
+            "method": "tools/call",
+            "params": {
+                "name": "save_session_handoff",
+                "arguments": {
+                    "goal": huge_goal,
+                    "status": "ok",
+                    "next_steps": "next"
+                }
+            }
+        }),
+    );
+    assert_eq!(oversized_handoff["result"]["isError"], json!(true));
+
+    // M2: resources/list must NOT expose other_ws_id, and resources/read on other_ws_id must fail
+    assert!(!uris.contains(&format!("chronoweave://capsule/{other_ws_id}").as_str()));
+    let cross_read = send_req(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 18,
+            "method": "resources/read",
+            "params": { "uri": format!("chronoweave://capsule/{other_ws_id}") }
+        }),
+    );
+    assert!(cross_read.get("error").is_some(), "cross-workspace resource read must be blocked");
 
     // Close stdin and verify clean exit with 0 stray stdout bytes
     drop(stdin);

@@ -32,6 +32,10 @@ struct Cli {
     /// Default capsule token budget override.
     #[arg(long)]
     default_capsule_tokens: Option<usize>,
+
+    /// Opt-in flag to allow listing and reading capsules across all registered workspaces.
+    #[arg(long)]
+    allow_all_workspaces: bool,
 }
 
 fn init_file_tracing() -> Option<tracing_appender::non_blocking::WorkerGuard> {
@@ -108,6 +112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             default_capsule_tokens: cli.default_capsule_tokens,
             ..Default::default()
         },
+        allow_all_workspaces: cli.allow_all_workspaces,
     };
 
     tracing::info!(
