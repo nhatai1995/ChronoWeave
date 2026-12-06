@@ -1,4 +1,5 @@
 pub mod cas;
+pub mod checkpoint;
 pub mod compiler;
 pub mod config;
 pub mod db;

@@ -1,0 +1,509 @@
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+
+use crate::cas::{
+    is_ignored_dir_path, is_sensitive_path, read_file_with_retry, retry_sharing_violation, CasStore,
+};
+use crate::db::{normalize_rel_path, with_immediate_tx};
+use crate::git::{
+    current_branch, is_cwignored, is_gitignored, read_cwignore, read_gitignore_rules,
+    read_head_baseline_filtered, resolve_safe_workspace_rel_path, DirtyKind, git_dirty_files,
+};
+use crate::graph::capture_file_revision_with_kind;
+
+static CP_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointEntry {
+    pub rel_path: String,
+    pub blob_hash: Option<String>,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointManifest {
+    pub version: u32,
+    pub branch: Option<String>,
+    pub entries: Vec<CheckpointEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointSummary {
+    pub id: i64,
+    pub label: String,
+    pub manifest_hash: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateCheckpointReport {
+    pub id: i64,
+    pub label: String,
+    pub manifest_hash: String,
+    pub file_count: usize,
+    pub skipped_files: usize,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollbackOptions {
+    pub dry_run: bool,
+    pub force: bool,
+    pub create_safety_checkpoint: bool,
+}
+
+impl Default for RollbackOptions {
+    fn default() -> Self {
+        Self {
+            dry_run: false,
+            force: false,
+            create_safety_checkpoint: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollbackReport {
+    pub checkpoint_id: i64,
+    pub label: String,
+    pub safety_checkpoint_id: Option<i64>,
+    pub restored_files: Vec<String>,
+    pub deleted_files: Vec<String>,
+    pub reset_to_head_files: Vec<String>,
+    pub untouched_untracked_files: Vec<String>,
+    pub dry_run: bool,
+}
+
+/// Captures all current working-tree dirty files losslessly into Private CAS and records
+/// an entry in the `checkpoints` table.
+pub fn create_checkpoint(
+    conn: &mut Connection,
+    cas: &CasStore,
+    workspace_id: i64,
+    workspace_root: &Path,
+    label: &str,
+    now_ms: i64,
+) -> io::Result<CreateCheckpointReport> {
+    let dirty = git_dirty_files(workspace_root).unwrap_or_default();
+    let cwignore = read_cwignore(workspace_root);
+    let gitignore = read_gitignore_rules(workspace_root);
+
+    let mut entries_map: BTreeMap<String, CheckpointEntry> = BTreeMap::new();
+    let mut skipped_files = 0usize;
+
+    for item in dirty {
+        let Some(norm) = resolve_safe_workspace_rel_path(workspace_root, &item.rel_path) else {
+            continue;
+        };
+        if is_sensitive_path(&norm)
+            || is_ignored_dir_path(&norm)
+            || is_cwignored(&norm, &cwignore)
+            || is_gitignored(&norm, &gitignore)
+        {
+            continue;
+        }
+
+        let disk_path = workspace_root.join(&norm);
+        match read_file_with_retry(&disk_path) {
+            Ok(bytes) => match cas.put_bytes(&norm, &bytes)? {
+                Some(hash) => {
+                    let kind = match item.kind {
+                        DirtyKind::Added | DirtyKind::Untracked => "added",
+                        DirtyKind::Modified => "modified",
+                        DirtyKind::Deleted => "modified",
+                    };
+                    entries_map.insert(
+                        norm.clone(),
+                        CheckpointEntry {
+                            rel_path: norm,
+                            blob_hash: Some(hash),
+                            kind: kind.to_string(),
+                        },
+                    );
+                }
+                None => {
+                    skipped_files += 1;
+                }
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                entries_map.insert(
+                    norm.clone(),
+                    CheckpointEntry {
+                        rel_path: norm,
+                        blob_hash: None,
+                        kind: "deleted".to_string(),
+                    },
+                );
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    let entries: Vec<CheckpointEntry> = entries_map.into_values().collect();
+    let file_count = entries.len();
+    let manifest = CheckpointManifest {
+        version: 1,
+        branch: current_branch(workspace_root),
+        entries,
+    };
+    let manifest_json = serde_json::to_string(&manifest).map_err(io::Error::other)?;
+    let manifest_hash = cas
+        .put_bytes(
+            ".chronoweave/checkpoint-manifest.json",
+            manifest_json.as_bytes(),
+        )?
+        .ok_or_else(|| io::Error::other("failed storing checkpoint manifest in CAS"))?;
+
+    let trimmed_label = label.trim();
+    let effective_label = if trimmed_label.is_empty() {
+        "manual"
+    } else {
+        trimmed_label
+    };
+
+    let id = with_immediate_tx(conn, |tx| {
+        tx.execute(
+            "INSERT INTO checkpoints (workspace_id, label, manifest_hash, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![workspace_id, effective_label, &manifest_hash, now_ms],
+        )?;
+        Ok::<_, rusqlite::Error>(tx.last_insert_rowid())
+    })
+    .map_err(|e| io::Error::other(e.to_string()))?;
+
+    Ok(CreateCheckpointReport {
+        id,
+        label: effective_label.to_string(),
+        manifest_hash,
+        file_count,
+        skipped_files,
+        created_at: now_ms,
+    })
+}
+
+/// Lists checkpoints for `workspace_id`, newest first.
+pub fn list_checkpoints(
+    conn: &Connection,
+    workspace_id: i64,
+    limit: usize,
+) -> rusqlite::Result<Vec<CheckpointSummary>> {
+    let safe_limit = limit.clamp(1, 200) as i64;
+    let mut stmt = conn.prepare(
+        "SELECT id, label, manifest_hash, created_at
+         FROM checkpoints
+         WHERE workspace_id = ?1
+         ORDER BY id DESC
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![workspace_id, safe_limit], |row| {
+        Ok(CheckpointSummary {
+            id: row.get(0)?,
+            label: row.get(1)?,
+            manifest_hash: row.get(2)?,
+            created_at: row.get(3)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// Returns all CAS hashes referenced by live checkpoints (both manifest blobs and every
+/// checkpoint entry blob hash) so GC retention/quota sweeps preserve rollback integrity.
+pub fn collect_checkpoint_protected_hashes(conn: &Connection, cas: &CasStore) -> HashSet<String> {
+    let mut protected = HashSet::new();
+    let Ok(mut stmt) = conn.prepare("SELECT manifest_hash FROM checkpoints") else {
+        return protected;
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+        return protected;
+    };
+    for mhash in rows.flatten() {
+        protected.insert(mhash.clone());
+        if let Ok(Some(bytes)) = cas.get_bytes(&mhash) {
+            if let Ok(manifest) = serde_json::from_slice::<CheckpointManifest>(&bytes) {
+                for entry in manifest.entries {
+                    if let Some(bh) = entry.blob_hash {
+                        protected.insert(bh);
+                    }
+                }
+            }
+        }
+    }
+    protected
+}
+
+/// Restores working-tree files from a recorded checkpoint (`id`, `label`, or latest if `None`).
+pub fn rollback_checkpoint(
+    conn: &mut Connection,
+    cas: &CasStore,
+    workspace_id: i64,
+    workspace_root: &Path,
+    target: Option<&str>,
+    opts: &RollbackOptions,
+    now_ms: i64,
+) -> io::Result<RollbackReport> {
+    let cp = resolve_checkpoint_target(conn, workspace_id, target)
+        .map_err(|e| io::Error::other(e.to_string()))?
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                match target {
+                    Some(t) => format!("checkpoint `{t}` not found"),
+                    None => "no checkpoints found for this workspace".to_string(),
+                },
+            )
+        })?;
+
+    let manifest_bytes = cas.get_bytes(&cp.manifest_hash)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("checkpoint #{} manifest blob `{}` missing from CAS", cp.id, cp.manifest_hash),
+        )
+    })?;
+    let manifest: CheckpointManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("corrupt manifest: {e}")))?;
+
+    // Pre-flight validation + loading all required CAS/HEAD bytes into memory before touching disk.
+    enum PlannedOp {
+        Write(String, Vec<u8>),
+        Delete(String),
+        ResetToHead(String, Vec<u8>),
+    }
+
+    let mut ops = Vec::new();
+    let mut restored_files = Vec::new();
+    let mut deleted_files = Vec::new();
+    let mut reset_to_head_files = Vec::new();
+    let mut untouched_untracked_files = Vec::new();
+    let mut manifest_paths = HashSet::new();
+
+    for entry in &manifest.entries {
+        let norm = resolve_safe_workspace_rel_path(workspace_root, &entry.rel_path).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsafe path in checkpoint manifest: {}", entry.rel_path),
+            )
+        })?;
+        if is_sensitive_path(&norm) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing to restore sensitive path: {norm}"),
+            ));
+        }
+        manifest_paths.insert(normalize_rel_path(&norm));
+
+        match &entry.blob_hash {
+            Some(hash) => {
+                let bytes = cas.get_bytes(hash)?.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("CAS blob `{hash}` missing for checkpoint path `{norm}`"),
+                    )
+                })?;
+                restored_files.push(norm.clone());
+                ops.push(PlannedOp::Write(norm, bytes));
+            }
+            None => {
+                deleted_files.push(norm.clone());
+                ops.push(PlannedOp::Delete(norm));
+            }
+        }
+    }
+
+    let current_dirty = git_dirty_files(workspace_root).unwrap_or_default();
+    let cwignore = read_cwignore(workspace_root);
+    let gitignore = read_gitignore_rules(workspace_root);
+
+    for item in current_dirty {
+        let Some(norm) = resolve_safe_workspace_rel_path(workspace_root, &item.rel_path) else {
+            continue;
+        };
+        if is_sensitive_path(&norm)
+            || is_ignored_dir_path(&norm)
+            || is_cwignored(&norm, &cwignore)
+            || is_gitignored(&norm, &gitignore)
+        {
+            continue;
+        }
+        if manifest_paths.contains(&normalize_rel_path(&norm)) {
+            continue;
+        }
+
+        if item.kind == DirtyKind::Untracked {
+            if opts.force {
+                deleted_files.push(norm.clone());
+                ops.push(PlannedOp::Delete(norm));
+            } else {
+                untouched_untracked_files.push(norm);
+            }
+            continue;
+        }
+
+        match read_head_baseline_filtered(workspace_root, &norm)? {
+            Some(head_bytes) => {
+                reset_to_head_files.push(norm.clone());
+                ops.push(PlannedOp::ResetToHead(norm, head_bytes));
+            }
+            None => {
+                if opts.force || item.kind == DirtyKind::Added {
+                    deleted_files.push(norm.clone());
+                    ops.push(PlannedOp::Delete(norm));
+                } else {
+                    untouched_untracked_files.push(norm);
+                }
+            }
+        }
+    }
+
+    if opts.dry_run {
+        return Ok(RollbackReport {
+            checkpoint_id: cp.id,
+            label: cp.label,
+            safety_checkpoint_id: None,
+            restored_files,
+            deleted_files,
+            reset_to_head_files,
+            untouched_untracked_files,
+            dry_run: true,
+        });
+    }
+
+    let safety_checkpoint_id = if opts.create_safety_checkpoint {
+        let safety_label = format!("pre-rollback-{}", cp.id);
+        let safety = create_checkpoint(
+            conn,
+            cas,
+            workspace_id,
+            workspace_root,
+            &safety_label,
+            now_ms,
+        )?;
+        Some(safety.id)
+    } else {
+        None
+    };
+
+    let mut touched_paths = Vec::new();
+    for op in ops {
+        match op {
+            PlannedOp::Write(rel, bytes) | PlannedOp::ResetToHead(rel, bytes) => {
+                let target_path = workspace_root.join(&rel);
+                write_file_atomic_with_retry(&target_path, &bytes)?;
+                touched_paths.push(rel);
+            }
+            PlannedOp::Delete(rel) => {
+                let target_path = workspace_root.join(&rel);
+                match retry_sharing_violation(|| fs::remove_file(&target_path)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+                touched_paths.push(rel);
+            }
+        }
+    }
+
+    for (idx, rel) in touched_paths.iter().enumerate() {
+        let rev_ts = now_ms + 1 + idx as i64;
+        let _ = capture_file_revision_with_kind(
+            conn,
+            cas,
+            workspace_id,
+            workspace_root,
+            None,
+            "rollback",
+            None,
+            rel,
+            None,
+            Some("rollback"),
+            rev_ts,
+        )?;
+    }
+
+    Ok(RollbackReport {
+        checkpoint_id: cp.id,
+        label: cp.label,
+        safety_checkpoint_id,
+        restored_files,
+        deleted_files,
+        reset_to_head_files,
+        untouched_untracked_files,
+        dry_run: false,
+    })
+}
+
+fn resolve_checkpoint_target(
+    conn: &Connection,
+    workspace_id: i64,
+    target: Option<&str>,
+) -> rusqlite::Result<Option<CheckpointSummary>> {
+    let map_row = |row: &rusqlite::Row<'_>| {
+        Ok(CheckpointSummary {
+            id: row.get(0)?,
+            label: row.get(1)?,
+            manifest_hash: row.get(2)?,
+            created_at: row.get(3)?,
+        })
+    };
+
+    let Some(raw) = target.map(str::trim).filter(|s| !s.is_empty()) else {
+        return conn
+            .query_row(
+                "SELECT id, label, manifest_hash, created_at
+                 FROM checkpoints WHERE workspace_id = ?1
+                 ORDER BY id DESC LIMIT 1",
+                params![workspace_id],
+                map_row,
+            )
+            .optional();
+    };
+
+    if let Ok(id) = raw.parse::<i64>() {
+        return conn
+            .query_row(
+                "SELECT id, label, manifest_hash, created_at
+                 FROM checkpoints WHERE workspace_id = ?1 AND id = ?2",
+                params![workspace_id, id],
+                map_row,
+            )
+            .optional();
+    }
+
+    conn.query_row(
+        "SELECT id, label, manifest_hash, created_at
+         FROM checkpoints WHERE workspace_id = ?1 AND label = ?2
+         ORDER BY id DESC LIMIT 1",
+        params![workspace_id, raw],
+        map_row,
+    )
+    .optional()
+}
+
+fn write_file_atomic_with_retry(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid target path"))?;
+    fs::create_dir_all(parent)?;
+
+    let seq = CP_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".cw-rb-{}-{seq}.tmp", std::process::id()));
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+
+    if let Err(err) = retry_sharing_violation(|| fs::rename(&tmp_path, target)) {
+        let _ = retry_sharing_violation(|| fs::remove_file(&tmp_path));
+        return Err(err);
+    }
+    Ok(())
+}

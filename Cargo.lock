@@ -283,6 +283,7 @@ dependencies = [
  "regex",
  "rusqlite",
  "serde",
+ "serde_json",
  "similar",
  "tempfile",
  "toml",

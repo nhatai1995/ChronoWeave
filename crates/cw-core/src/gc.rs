@@ -4,6 +4,7 @@ use std::time::SystemTime;
 use rusqlite::{params, Connection, Transaction};
 
 use crate::cas::CasStore;
+use crate::checkpoint::collect_checkpoint_protected_hashes;
 use crate::config::CwConfig;
 use crate::db::{
     checkpoint_truncate_with_retry, cleanup_orphaned_links, collect_unreferenced_hashes,
@@ -174,7 +175,9 @@ fn run_retention_sweep(
             cleanup_orphaned_links(tx, ws_id)?;
         }
 
-        let orphans = collect_unreferenced_hashes(tx, candidates)?;
+        let mut orphans = collect_unreferenced_hashes(tx, candidates)?;
+        let protected = collect_checkpoint_protected_hashes(tx, cas);
+        orphans.retain(|h| !protected.contains(h));
         let (deleted, freed) = purge_orphans_with_size(cas, &orphans)?;
         Ok::<_, ForgetError>((rev_rows.len(), cmd_rows.len(), deleted, freed))
     })?;
@@ -300,7 +303,9 @@ fn evict_oldest_revisions_batch(
             cleanup_orphaned_links(tx, *ws_id)?;
         }
 
-        let orphans = collect_unreferenced_hashes(tx, candidates)?;
+        let mut orphans = collect_unreferenced_hashes(tx, candidates)?;
+        let protected = collect_checkpoint_protected_hashes(tx, cas);
+        orphans.retain(|h| !protected.contains(h));
         let (deleted, freed) = purge_orphans_with_size(cas, &orphans)?;
         Ok::<_, ForgetError>((batch.len(), deleted, freed))
     })
@@ -327,6 +332,7 @@ fn sweep_orphan_blobs(
                 live.insert(h?);
             }
         }
+        live.extend(collect_checkpoint_protected_hashes(tx, cas));
 
         let now = SystemTime::now();
         let mut orphans = Vec::new();

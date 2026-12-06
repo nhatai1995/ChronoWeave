@@ -290,7 +290,7 @@ pub fn read_file_with_retry(path: &Path) -> io::Result<Vec<u8>> {
     retry_sharing_violation(|| fs::read(path))
 }
 
-fn retry_sharing_violation<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+pub(crate) fn retry_sharing_violation<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     const BACKOFF_MS: [u64; 3] = [50, 100, 150];
     for (idx, &delay) in BACKOFF_MS.iter().enumerate() {
         match op() {
