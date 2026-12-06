@@ -1,0 +1,279 @@
+use std::fs;
+use std::path::Path;
+
+use cw_core::compiler::{compile_capsule, estimate_tokens, CompileOptions};
+use cw_core::config::{data_dir, CliOverrides, CwConfig};
+use cw_core::db::{forget_by_path, forget_since, register_workspace};
+use cw_core::git::current_branch;
+use cw_core::graph::{
+    find_workspace, save_handoff, set_workspace_paused, workspace_stats,
+};
+
+use crate::common::{
+    now_ms, open_workspace_ctx, refresh_branch_if_present, require_registered_workspace,
+};
+
+pub fn cmd_init(path: Option<&Path>, overrides: &CliOverrides) -> Result<(), String> {
+    let mut ctx = open_workspace_ctx(path, overrides)?;
+    let branch = current_branch(&ctx.workspace_root);
+    let ts = now_ms();
+    let ws_id = register_workspace(&mut ctx.conn, &ctx.norm_root, branch.as_deref(), ts)
+        .map_err(|e| format!("register workspace failed: {e}"))?;
+
+    println!(
+        "Initialized ChronoWeave workspace #{ws_id}: {} (branch: {})",
+        ctx.workspace_root.display(),
+        branch.as_deref().unwrap_or("unknown")
+    );
+    println!("Data dir: {}", ctx.data_dir.display());
+    Ok(())
+}
+
+pub fn cmd_capsule(
+    tokens: Option<usize>,
+    workspace: Option<&Path>,
+    no_diffs: bool,
+    overrides: &CliOverrides,
+) -> Result<(), String> {
+    let mut ctx = open_workspace_ctx(workspace, overrides)?;
+    let ws = require_registered_workspace(&ctx)?;
+    refresh_branch_if_present(&mut ctx, ws.id);
+
+    let max_tokens = tokens.unwrap_or(ctx.cfg.default_capsule_tokens);
+    let capsule = compile_capsule(
+        &ctx.conn,
+        &ctx.cas,
+        ws.id,
+        &CompileOptions {
+            max_tokens,
+            now_ms: now_ms(),
+            nonce: None,
+            include_diffs: !no_diffs,
+        },
+    )
+    .map_err(|e| format!("compile capsule failed: {e}"))?;
+
+    println!("{capsule}");
+    eprintln!(
+        "[cw capsule: ~{} / {} estimated tokens]",
+        estimate_tokens(&capsule),
+        max_tokens
+    );
+    Ok(())
+}
+
+pub fn cmd_pause(workspace: Option<&Path>, overrides: &CliOverrides) -> Result<(), String> {
+    let mut ctx = open_workspace_ctx(workspace, overrides)?;
+    let ws = require_registered_workspace(&ctx)?;
+    set_workspace_paused(&mut ctx.conn, ws.id, true).map_err(|e| e.to_string())?;
+    println!("Paused ChronoWeave tracking for {}", ctx.workspace_root.display());
+    Ok(())
+}
+
+pub fn cmd_resume(workspace: Option<&Path>, overrides: &CliOverrides) -> Result<(), String> {
+    let mut ctx = open_workspace_ctx(workspace, overrides)?;
+    let ws = require_registered_workspace(&ctx)?;
+    set_workspace_paused(&mut ctx.conn, ws.id, false).map_err(|e| e.to_string())?;
+    println!("Resumed ChronoWeave tracking for {}", ctx.workspace_root.display());
+    Ok(())
+}
+
+pub fn cmd_handoff(
+    goal: &str,
+    status: &str,
+    next_steps: &str,
+    workspace: Option<&Path>,
+    overrides: &CliOverrides,
+) -> Result<(), String> {
+    let mut ctx = open_workspace_ctx(workspace, overrides)?;
+    let ws = require_registered_workspace(&ctx)?;
+    let branch = refresh_branch_if_present(&mut ctx, ws.id);
+    let id = save_handoff(
+        &mut ctx.conn,
+        ws.id,
+        branch.as_deref(),
+        "user",
+        goal,
+        status,
+        next_steps,
+        now_ms(),
+    )
+    .map_err(|e| format!("save handoff failed: {e}"))?;
+    println!("Saved handoff #{id} for {}", ctx.workspace_root.display());
+    Ok(())
+}
+
+pub fn cmd_forget(
+    last: Option<&str>,
+    path: Option<&str>,
+    workspace: Option<&Path>,
+    overrides: &CliOverrides,
+) -> Result<(), String> {
+    let mut ctx = open_workspace_ctx(workspace, overrides)?;
+    let ws = require_registered_workspace(&ctx)?;
+
+    let report = match (last, path) {
+        (Some(dur_str), None) => {
+            let dur_ms = parse_duration_ms(dur_str)?;
+            let cutoff = now_ms().saturating_sub(dur_ms);
+            forget_since(&mut ctx.conn, Some(&ctx.cas), ws.id, cutoff)
+                .map_err(|e| format!("forget --last failed: {e}"))?
+        }
+        (None, Some(rel_path)) => forget_by_path(&mut ctx.conn, Some(&ctx.cas), ws.id, rel_path)
+            .map_err(|e| format!("forget --path failed: {e}"))?,
+        (Some(_), Some(_)) => {
+            return Err("specify either `--last <dur>` or `--path <file>`, not both".to_string());
+        }
+        (None, None) => {
+            return Err("specify `--last <dur>` (e.g. 15m) or `--path <file>`".to_string());
+        }
+    };
+
+    println!(
+        "Forgot records ({} unreferenced hashes, {} CAS blobs deleted, checkpoint_completed={}).",
+        report.unreferenced_hashes.len(),
+        report.deleted_blobs,
+        report.checkpoint_completed
+    );
+    if report.wal_busy {
+        eprintln!(
+            "WARNING: WAL checkpoint pending (another reader is holding a lock); data will be physically purged once readers close."
+        );
+    }
+    Ok(())
+}
+
+pub fn parse_duration_ms(raw: &str) -> Result<i64, String> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 2 {
+        return Err(format!("invalid duration `{raw}` (expected e.g. 30s, 15m, 2h, 1d)"));
+    }
+    let (num_part, unit) = trimmed.split_at(trimmed.len() - 1);
+    let val: i64 = num_part
+        .parse()
+        .map_err(|_| format!("invalid numeric duration in `{raw}`"))?;
+    if val <= 0 {
+        return Err(format!("duration `{raw}` must be > 0"));
+    }
+    let mult: i64 = match unit.to_ascii_lowercase().as_str() {
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return Err(format!("unsupported duration unit `{unit}` in `{raw}`")),
+    };
+    val.checked_mul(mult)
+        .ok_or_else(|| format!("duration `{raw}` overflows i64"))
+}
+
+pub fn cmd_doctor(workspace: Option<&Path>, overrides: &CliOverrides) -> bool {
+    let mut healthy = true;
+
+    match data_dir() {
+        Ok(dir) => println!("[OK] data_dir: {}", dir.display()),
+        Err(e) => {
+            eprintln!("[FAIL] data_dir: {e}");
+            return false;
+        }
+    }
+
+    match CwConfig::load_default(overrides) {
+        Ok(cfg) => println!(
+            "[OK] config: max_file_bytes={}, busy_timeout_ms={}, default_capsule_tokens={}",
+            cfg.max_file_bytes, cfg.busy_timeout_ms, cfg.default_capsule_tokens
+        ),
+        Err(e) => {
+            eprintln!("[FAIL] config: {e}");
+            return false;
+        }
+    }
+
+    let ctx = match open_workspace_ctx(workspace, overrides) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[FAIL] workspace/db open: {e}");
+            return false;
+        }
+    };
+
+    let journal: String = ctx
+        .conn
+        .pragma_query_value(None, "journal_mode", |r| r.get(0))
+        .unwrap_or_default();
+    let user_ver: i64 = ctx
+        .conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap_or(0);
+    let quick: String = ctx
+        .conn
+        .query_row("PRAGMA quick_check", [], |r| r.get(0))
+        .unwrap_or_else(|e| format!("error: {e}"));
+
+    if journal.eq_ignore_ascii_case("wal") && user_ver >= 1 && quick.eq_ignore_ascii_case("ok") {
+        println!("[OK] sqlite: journal={journal}, schema_v={user_ver}, quick_check={quick}");
+    } else {
+        eprintln!("[FAIL] sqlite: journal={journal}, schema_v={user_ver}, quick_check={quick}");
+        healthy = false;
+    }
+
+    match ctx.cas.total_size_bytes() {
+        Ok(bytes) => {
+            let mb = bytes as f64 / (1024.0 * 1024.0);
+            println!(
+                "[OK] cas: {:.2} MB used (workspace quota {} MB, global quota {} MB)",
+                mb, ctx.cfg.cas_workspace_quota_mb, ctx.cfg.cas_global_quota_mb
+            );
+        }
+        Err(e) => {
+            eprintln!("[FAIL] cas: {e}");
+            healthy = false;
+        }
+    }
+
+    match find_workspace(&ctx.conn, &ctx.norm_root) {
+        Ok(Some(ws)) => {
+            let stats = workspace_stats(&ctx.conn, ws.id);
+            println!(
+                "[OK] workspace: #{} {} (branch={}, paused={})",
+                ws.id,
+                ctx.workspace_root.display(),
+                ws.current_branch.as_deref().unwrap_or("unknown"),
+                ws.paused
+            );
+            if let Ok(st) = stats {
+                println!(
+                    "[OK] counts: revisions={}, commands={}, unresolved_failures={}, handoffs={}",
+                    st.revision_count, st.command_count, st.unresolved_failures, st.handoff_count
+                );
+            }
+        }
+        Ok(None) => {
+            println!(
+                "[WARN] workspace `{}` not initialized (run `cw init`)",
+                ctx.workspace_root.display()
+            );
+        }
+        Err(e) => {
+            eprintln!("[FAIL] workspace lookup: {e}");
+            healthy = false;
+        }
+    }
+
+    let local_hooks = ctx
+        .workspace_root
+        .join(".claude")
+        .join("settings.local.json");
+    let has_claude_hooks = fs::read_to_string(&local_hooks)
+        .map(|s| s.contains("hook claude-code"))
+        .unwrap_or(false);
+    if has_claude_hooks {
+        println!("[OK] claude-code hooks: installed in {}", local_hooks.display());
+    } else {
+        println!(
+            "[WARN] claude-code hooks: not found in {} (run `cw hook install --client claude-code`)",
+            local_hooks.display()
+        );
+    }
+
+    healthy
+}

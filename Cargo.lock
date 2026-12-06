@@ -185,8 +185,11 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "cw-core",
+ "dunce",
+ "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -200,6 +203,7 @@ dependencies = [
  "regex",
  "rusqlite",
  "serde",
+ "similar",
  "tempfile",
  "toml",
  "zstd",

@@ -1,103 +1,231 @@
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+mod commands;
+mod common;
+mod hook_claude;
+mod install;
+mod run_cmd;
+
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
-use serde::Serialize;
+use cw_core::config::CliOverrides;
 
 #[derive(Parser)]
-#[command(name = "cw", version, about = "ChronoWeave CLI (M0 Spike)")]
+#[command(name = "cw", version, about = "ChronoWeave CLI — Causal Context Engine")]
 struct Cli {
+    #[arg(long, global = true)]
+    busy_timeout_ms: Option<u64>,
+
+    #[arg(long, global = true)]
+    max_file_bytes: Option<usize>,
+
+    #[arg(long, global = true)]
+    default_capsule_tokens: Option<usize>,
+
     #[command(subcommand)]
     command: Commands,
 }
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Records raw hook payloads from AI clients into JSONL fixtures (always fail-open).
-    HookProbe {
+    /// Initializes ChronoWeave tracking for the current (or given) workspace.
+    Init {
+        path: Option<PathBuf>,
+    },
+    /// Lifecycle hook adapters and installer.
+    Hook {
+        #[command(subcommand)]
+        action: HookAction,
+    },
+    /// Executes a command while teeing stdout/stderr and recording causal links.
+    Run {
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
+    },
+    /// Compiles and prints the current Work Capsule to stdout.
+    Capsule {
         #[arg(long)]
+        tokens: Option<usize>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        no_diffs: bool,
+    },
+    /// Checks SQLite WAL, CAS quotas, workspace status, and installed hooks.
+    Doctor {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// Pauses hook and run recording for this workspace.
+    Pause {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// Resumes hook and run recording for this workspace.
+    Resume {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// Permanently deletes recent history or a file's history from SQLite, FTS5, and CAS.
+    Forget {
+        #[arg(long)]
+        last: Option<String>,
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// Saves an explicit handoff note for the next agent or session.
+    Handoff {
+        #[arg(long)]
+        goal: String,
+        #[arg(long)]
+        status: String,
+        #[arg(long)]
+        next_steps: String,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// Removes ChronoWeave hooks (and optionally purges workspace data).
+    Uninstall {
+        #[arg(long, default_value = "claude-code")]
         client: String,
         #[arg(long)]
-        event: String,
-        #[arg(long, default_value = "fixtures/hook_probes")]
-        out_dir: PathBuf,
+        global: bool,
+        #[arg(long)]
+        purge_data: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
     },
-    /// Prints the M0 version tag.
+    /// Prints the ChronoWeave CLI version tag.
     Version,
 }
 
-#[derive(Serialize)]
-struct ProbeRecord {
-    timestamp_ms: u128,
-    client: String,
-    event: String,
-    cwd: String,
-    raw_len: usize,
-    payload: serde_json::Value,
-}
-
-fn run_hook_probe(client: String, event: String, out_dir: PathBuf) {
-    let mut raw = String::new();
-    let _ = std::io::stdin().read_to_string(&mut raw);
-
-    let payload = serde_json::from_str::<serde_json::Value>(&raw)
-        .unwrap_or_else(|_| serde_json::Value::String(raw.clone()));
-
-    let timestamp_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-
-    let cwd = std::env::current_dir()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-
-    let record = ProbeRecord {
-        timestamp_ms,
-        client: client.clone(),
-        event: event.clone(),
-        cwd,
-        raw_len: raw.len(),
-        payload,
-    };
-
-    if let Ok(line) = serde_json::to_string(&record) {
-        if fs::create_dir_all(&out_dir).is_ok() {
-            let safe_client = sanitize_filename(&client);
-            let safe_event = sanitize_filename(&event);
-            let file_path = out_dir.join(format!("{safe_client}_{safe_event}.jsonl"));
-            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(file_path) {
-                let _ = writeln!(file, "{line}");
-            }
-        }
-    }
-
-    println!("{{}}");
-}
-
-fn sanitize_filename(input: &str) -> String {
-    input
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
+#[derive(Subcommand)]
+enum HookAction {
+    /// Claude Code lifecycle hook entrypoint (reads JSON payload from stdin, always fail-open).
+    ClaudeCode {
+        event: String,
+    },
+    /// Installs ChronoWeave lifecycle hooks safely into client settings.
+    Install {
+        #[arg(long)]
+        client: String,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        global: bool,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
 }
 
 fn main() {
     let cli = Cli::parse();
-    match cli.command {
-        Commands::HookProbe {
+    let overrides = CliOverrides {
+        busy_timeout_ms: cli.busy_timeout_ms,
+        max_file_bytes: cli.max_file_bytes,
+        default_capsule_tokens: cli.default_capsule_tokens,
+        ..Default::default()
+    };
+
+    let code = match cli.command {
+        Commands::Init { path } => run_unit(commands::cmd_init(path.as_deref(), &overrides)),
+        Commands::Hook { action } => match action {
+            HookAction::ClaudeCode { event } => {
+                hook_claude::run_hook(&event, &overrides);
+                0
+            }
+            HookAction::Install {
+                client,
+                dry_run,
+                global,
+                workspace,
+            } => run_unit(install::install_hooks(
+                &client,
+                dry_run,
+                global,
+                workspace.as_deref(),
+            )),
+        },
+        Commands::Run { cmd } => run_cmd::execute_run(&cmd, &overrides),
+        Commands::Capsule {
+            tokens,
+            workspace,
+            no_diffs,
+        } => run_unit(commands::cmd_capsule(
+            tokens,
+            workspace.as_deref(),
+            no_diffs,
+            &overrides,
+        )),
+        Commands::Doctor { workspace } => {
+            if commands::cmd_doctor(workspace.as_deref(), &overrides) {
+                0
+            } else {
+                1
+            }
+        }
+        Commands::Pause { workspace } => {
+            run_unit(commands::cmd_pause(workspace.as_deref(), &overrides))
+        }
+        Commands::Resume { workspace } => {
+            run_unit(commands::cmd_resume(workspace.as_deref(), &overrides))
+        }
+        Commands::Forget {
+            last,
+            path,
+            workspace,
+        } => run_unit(commands::cmd_forget(
+            last.as_deref(),
+            path.as_deref(),
+            workspace.as_deref(),
+            &overrides,
+        )),
+        Commands::Handoff {
+            goal,
+            status,
+            next_steps,
+            workspace,
+        } => run_unit(commands::cmd_handoff(
+            &goal,
+            &status,
+            &next_steps,
+            workspace.as_deref(),
+            &overrides,
+        )),
+        Commands::Uninstall {
             client,
-            event,
-            out_dir,
-        } => run_hook_probe(client, event, out_dir),
-        Commands::Version => println!("cw 0.1.0-m0"),
+            global,
+            purge_data,
+            dry_run,
+            workspace,
+        } => run_unit(install::uninstall_hooks(
+            &client,
+            global,
+            purge_data,
+            dry_run,
+            workspace.as_deref(),
+            &overrides,
+        )),
+        Commands::Version => {
+            println!("cw 0.1.0 (m1)");
+            0
+        }
+    };
+
+    if code != 0 {
+        std::process::exit(code);
+    }
+}
+
+fn run_unit(res: Result<(), String>) -> i32 {
+    match res {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("error: {err}");
+            1
+        }
     }
 }

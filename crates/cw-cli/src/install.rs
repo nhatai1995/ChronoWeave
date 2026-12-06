@@ -1,0 +1,254 @@
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use cw_core::config::CliOverrides;
+use cw_core::db::forget_since;
+use cw_core::graph::find_workspace;
+use serde_json::{json, Map, Value};
+
+use crate::common::{open_workspace_ctx, resolve_workspace_root};
+
+const CLAUDE_HOOK_EVENTS: &[(&str, &str)] = &[
+    ("SessionStart", "startup|resume|compact"),
+    ("PreToolUse", "Bash|Edit|Write|MultiEdit"),
+    ("PostToolUse", "Bash|Edit|Write|MultiEdit"),
+    ("PostToolUseFailure", "Bash|Edit|Write|MultiEdit"),
+    ("PreCompact", ""),
+    ("Stop", ""),
+];
+
+pub fn install_hooks(
+    client: &str,
+    dry_run: bool,
+    global: bool,
+    workspace: Option<&Path>,
+) -> Result<(), String> {
+    if !client.eq_ignore_ascii_case("claude-code") {
+        return Err(format!(
+            "unsupported hook client `{client}` in M1 (supported: claude-code; Antigravity arrives in M1.5)"
+        ));
+    }
+
+    let target = resolve_claude_settings_path(global, workspace)?;
+    let exe_cmd_prefix = resolve_cw_exe_command()?;
+    let mut root = read_json_object(&target)?;
+
+    let hooks_obj = ensure_object_field(&mut root, "hooks");
+    strip_chronoweave_hooks(hooks_obj);
+
+    for (event, matcher) in CLAUDE_HOOK_EVENTS {
+        let cmd = format!("{exe_cmd_prefix} hook claude-code {event}");
+        let entry = if matcher.is_empty() {
+            json!({
+                "hooks": [{
+                    "type": "command",
+                    "command": cmd,
+                    "timeout": 5
+                }]
+            })
+        } else {
+            json!({
+                "matcher": matcher,
+                "hooks": [{
+                    "type": "command",
+                    "command": cmd,
+                    "timeout": 5
+                }]
+            })
+        };
+
+        let arr = ensure_array_field(hooks_obj, event);
+        arr.push(entry);
+    }
+
+    let pretty = serde_json::to_string_pretty(&Value::Object(root)).map_err(|e| e.to_string())?;
+    if dry_run {
+        println!("[dry-run] Target: {}", target.display());
+        println!("{pretty}");
+        return Ok(());
+    }
+
+    write_atomic_with_backup(&target, format!("{pretty}\n").as_bytes())?;
+    println!("Installed ChronoWeave Claude Code hooks into {}", target.display());
+    Ok(())
+}
+
+pub fn uninstall_hooks(
+    client: &str,
+    global: bool,
+    purge_data: bool,
+    dry_run: bool,
+    workspace: Option<&Path>,
+    overrides: &CliOverrides,
+) -> Result<(), String> {
+    if !client.eq_ignore_ascii_case("claude-code") {
+        return Err(format!("unsupported hook client `{client}` in M1 (supported: claude-code)"));
+    }
+
+    let target = resolve_claude_settings_path(global, workspace)?;
+    if target.exists() {
+        let mut root = read_json_object(&target)?;
+        if let Some(Value::Object(hooks_obj)) = root.get_mut("hooks") {
+            strip_chronoweave_hooks(hooks_obj);
+            if hooks_obj.is_empty() {
+                root.remove("hooks");
+            }
+        }
+        let pretty =
+            serde_json::to_string_pretty(&Value::Object(root)).map_err(|e| e.to_string())?;
+        if dry_run {
+            println!("[dry-run] Uninstall target: {}", target.display());
+            println!("{pretty}");
+        } else {
+            write_atomic_with_backup(&target, format!("{pretty}\n").as_bytes())?;
+            println!("Removed ChronoWeave hooks from {}", target.display());
+        }
+    } else {
+        println!("No Claude Code settings found at {}", target.display());
+    }
+
+    if purge_data && !dry_run {
+        let mut ctx = open_workspace_ctx(workspace, overrides)?;
+        if let Some(ws) = find_workspace(&ctx.conn, &ctx.norm_root).map_err(|e| e.to_string())? {
+            let report = forget_since(&mut ctx.conn, Some(&ctx.cas), ws.id, 0)
+                .map_err(|e| format!("purge data failed: {e}"))?;
+            let _ = ctx
+                .conn
+                .execute("DELETE FROM workspaces WHERE id = ?1", rusqlite::params![ws.id]);
+            println!(
+                "Purged workspace data ({} CAS blobs removed; wal_busy={}).",
+                report.deleted_blobs, report.wal_busy
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn resolve_claude_settings_path(global: bool, workspace: Option<&Path>) -> Result<PathBuf, String> {
+    if global {
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+            .ok_or_else(|| "could not determine home directory".to_string())?;
+        return Ok(home.join(".claude").join("settings.json"));
+    }
+    let root = resolve_workspace_root(workspace).map_err(|e| format!("workspace error: {e}"))?;
+    Ok(root.join(".claude").join("settings.local.json"))
+}
+
+fn resolve_cw_exe_command() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let simplified = dunce::simplified(&exe);
+    let forward = simplified.to_string_lossy().replace('\\', "/");
+    Ok(format!("\"{forward}\""))
+}
+
+fn read_json_object(path: &Path) -> Result<Map<String, Value>, String> {
+    if !path.exists() {
+        return Ok(Map::new());
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+    if raw.trim().is_empty() {
+        return Ok(Map::new());
+    }
+    match serde_json::from_str::<Value>(&raw) {
+        Ok(Value::Object(map)) => Ok(map),
+        Ok(_) => Err(format!("{} must contain a JSON object at top level", path.display())),
+        Err(e) => Err(format!("invalid JSON in {}: {e}", path.display())),
+    }
+}
+
+fn ensure_object_field<'a>(
+    map: &'a mut Map<String, Value>,
+    key: &str,
+) -> &'a mut Map<String, Value> {
+    if !matches!(map.get(key), Some(Value::Object(_))) {
+        map.insert(key.to_string(), Value::Object(Map::new()));
+    }
+    match map.get_mut(key) {
+        Some(Value::Object(obj)) => obj,
+        _ => unreachable!(),
+    }
+}
+
+fn ensure_array_field<'a>(map: &'a mut Map<String, Value>, key: &str) -> &'a mut Vec<Value> {
+    if !matches!(map.get(key), Some(Value::Array(_))) {
+        map.insert(key.to_string(), Value::Array(Vec::new()));
+    }
+    match map.get_mut(key) {
+        Some(Value::Array(arr)) => arr,
+        _ => unreachable!(),
+    }
+}
+
+fn strip_chronoweave_hooks(hooks_obj: &mut Map<String, Value>) {
+    let mut empty_events = Vec::new();
+    for (event, val) in hooks_obj.iter_mut() {
+        let Some(entries) = val.as_array_mut() else {
+            continue;
+        };
+        entries.retain_mut(|entry| {
+            let Some(obj) = entry.as_object_mut() else {
+                return true;
+            };
+            let Some(Value::Array(inner_hooks)) = obj.get_mut("hooks") else {
+                return true;
+            };
+            inner_hooks.retain(|h| !is_chronoweave_hook(h));
+            !inner_hooks.is_empty()
+        });
+        if entries.is_empty() {
+            empty_events.push(event.clone());
+        }
+    }
+    for ev in empty_events {
+        hooks_obj.remove(&ev);
+    }
+}
+
+fn is_chronoweave_hook(hook_val: &Value) -> bool {
+    hook_val
+        .get("command")
+        .and_then(|v| v.as_str())
+        .is_some_and(|cmd| cmd.contains("hook claude-code"))
+}
+
+fn write_atomic_with_backup(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("invalid target path: {}", target.display()))?;
+    fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
+
+    if target.exists() {
+        let bak_name = format!(
+            "{}.bak",
+            target
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("settings.json")
+        );
+        let bak_path = parent.join(bak_name);
+        fs::copy(target, &bak_path).map_err(|e| format!("backup failed: {e}"))?;
+    }
+
+    let tmp_path = parent.join(format!(".cw-tmp-{}", std::process::id()));
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("open temp file failed: {e}"))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("write temp file failed: {e}"))?;
+        f.sync_all().map_err(|e| format!("sync temp file failed: {e}"))?;
+    }
+
+    fs::rename(&tmp_path, target).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("atomic rename failed: {e}")
+    })
+}
