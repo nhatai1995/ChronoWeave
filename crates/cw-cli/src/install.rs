@@ -479,12 +479,9 @@ pub(crate) fn write_atomic_with_backup(target: &Path, bytes: &[u8]) -> Result<()
     };
     let write_target = resolved_cow.as_ref();
 
-    if write_target.exists() {
-        if let Ok(existing) = fs::read(write_target) {
-            if existing == bytes {
-                return Ok(());
-            }
-        }
+    let existing_bytes = fs::read(write_target).ok();
+    if existing_bytes.as_deref() == Some(bytes) {
+        return Ok(());
     }
 
     let parent = write_target
@@ -495,7 +492,7 @@ pub(crate) fn write_atomic_with_backup(target: &Path, bytes: &[u8]) -> Result<()
     #[cfg(unix)]
     let orig_perms = fs::metadata(write_target).ok().map(|m| m.permissions());
 
-    if write_target.exists() {
+    if let Some(ref orig_bytes) = existing_bytes {
         let bak_name = format!(
             "{}.bak",
             write_target
@@ -504,11 +501,31 @@ pub(crate) fn write_atomic_with_backup(target: &Path, bytes: &[u8]) -> Result<()
                 .unwrap_or("settings.json")
         );
         let bak_path = parent.join(bak_name);
-        if !bak_path.exists() {
-            fs::copy(write_target, &bak_path).map_err(|e| format!("backup failed: {e}"))?;
+        // R3: Use symlink_metadata (not exists()) so dangling symlinks are detected and never followed.
+        // create_new(true) maps to O_CREAT|O_EXCL, which POSIX guarantees will never follow symlinks.
+        if fs::symlink_metadata(&bak_path).is_err() {
+            let mut bak_opts = OpenOptions::new();
+            bak_opts.write(true).create_new(true);
             #[cfg(unix)]
-            if let Some(ref perms) = orig_perms {
-                let _ = fs::set_permissions(&bak_path, perms.clone());
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                bak_opts.mode(0o600);
+            }
+            match bak_opts.open(&bak_path) {
+                Ok(mut bf) => {
+                    #[cfg(unix)]
+                    if let Some(ref perms) = orig_perms {
+                        let _ = bf.set_permissions(perms.clone());
+                    }
+                    if let Err(e) = bf.write_all(orig_bytes).and_then(|()| bf.sync_all()) {
+                        let _ = fs::remove_file(&bak_path);
+                        return Err(format!("backup failed: {e}"));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    // Backup file or pre-existing symlink appeared; never overwrite or follow it.
+                }
+                Err(e) => return Err(format!("backup failed: {e}")),
             }
         }
     }
@@ -521,8 +538,21 @@ pub(crate) fn write_atomic_with_backup(target: &Path, bytes: &[u8]) -> Result<()
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let candidate = parent.join(format!(".cw-tmp-{}-{seq}-{nanos}.tmp", std::process::id()));
-        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+        // R2: Create temp file strictly as 0600 on Unix and apply original permissions on the open fd
+        // BEFORE writing any payload so sensitive 0600 files are never world-readable.
+        let mut tmp_opts = OpenOptions::new();
+        tmp_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            tmp_opts.mode(0o600);
+        }
+        match tmp_opts.open(&candidate) {
             Ok(mut f) => {
+                #[cfg(unix)]
+                if let Some(ref perms) = orig_perms {
+                    let _ = f.set_permissions(perms.clone());
+                }
                 if let Err(e) = f.write_all(bytes) {
                     let _ = fs::remove_file(&candidate);
                     return Err(format!("write temp file failed: {e}"));
@@ -540,13 +570,64 @@ pub(crate) fn write_atomic_with_backup(target: &Path, bytes: &[u8]) -> Result<()
         }
     };
 
-    #[cfg(unix)]
-    if let Some(perms) = orig_perms {
-        let _ = fs::set_permissions(&tmp_path, perms);
-    }
-
     fs::rename(&tmp_path, write_target).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         format!("atomic rename failed: {e}")
     })
+}
+
+#[cfg(all(test, unix))]
+mod atomic_write_tests {
+    use std::fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    use super::write_atomic_with_backup;
+    use tempfile::TempDir;
+
+    #[test]
+    fn new_file_created_0600_and_dangling_bak_symlink_not_followed() {
+        let tmp = TempDir::new().unwrap();
+
+        // R2: brand-new file created with restrictive 0600 mode (temp file born 0600).
+        let brand_new = tmp.path().join("fresh.json");
+        write_atomic_with_backup(&brand_new, b"{\"ok\":true}\n").unwrap();
+        let new_mode = fs::metadata(&brand_new).unwrap().permissions().mode() & 0o777;
+        assert_eq!(new_mode, 0o600, "R2: newly created file should be 0600, got {new_mode:o}");
+
+        // R2 + R3: existing 0600 file gets a 0600 .bak and keeps 0600.
+        let secret = tmp.path().join("secret.rc");
+        fs::write(&secret, b"export SECRET=1\n").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+        write_atomic_with_backup(&secret, b"export SECRET=1\n# hook\n").unwrap();
+        let secret_mode = fs::metadata(&secret).unwrap().permissions().mode() & 0o777;
+        assert_eq!(secret_mode, 0o600, "R2: updated file mode drifted: {secret_mode:o}");
+        let bak_mode = fs::metadata(tmp.path().join("secret.rc.bak"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(bak_mode, 0o600, "R2/R3: backup file mode drifted: {bak_mode:o}");
+
+        // R3: dangling .bak symlink must NOT be followed to create its target.
+        let victim_dir = TempDir::new().unwrap();
+        let victim_target = victim_dir.path().join(".bash_aliases");
+        let target = tmp.path().join("settings.local.json");
+        let dangling_bak = tmp.path().join("settings.local.json.bak");
+        fs::write(&target, b"{\"x\":\"$(evil)\"}\n").unwrap();
+        symlink(&victim_target, &dangling_bak).unwrap();
+
+        write_atomic_with_backup(&target, b"{\"x\":\"updated\"}\n").unwrap();
+        assert!(
+            !victim_target.exists(),
+            "R3: write_atomic_with_backup followed dangling .bak symlink and created {}",
+            victim_target.display()
+        );
+        assert!(
+            fs::symlink_metadata(&dangling_bak)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "R3: dangling .bak symlink should remain untouched"
+        );
+    }
 }

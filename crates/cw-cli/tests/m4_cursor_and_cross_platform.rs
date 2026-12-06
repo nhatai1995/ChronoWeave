@@ -556,4 +556,59 @@ fn unix_setup_preserves_symlink_and_permissions_0600() {
     let updated = fs::read_to_string(&real_rc).unwrap();
     assert!(updated.contains("export FOO=bar"));
     assert!(updated.contains("# >>> ChronoWeave Hook >>>"));
+    let bak_mode = fs::metadata(dotfiles.path().join("zshrc.bak"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(bak_mode, 0o600, "R2/R3: backup of 0600 rc must also be 0600, got {bak_mode:o}");
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_setup_refuses_dangling_bak_symlink_without_creating_target() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let data = TempDir::new().unwrap();
+    let repo = TempDir::new().unwrap();
+    init_temp_git_repo(repo.path());
+
+    let home = TempDir::new().unwrap();
+    let victim_dir = TempDir::new().unwrap();
+    let victim_file = victim_dir.path().join(".bash_aliases");
+
+    let rc = home.path().join(".zshrc");
+    fs::write(&rc, "# payload\nexport SAFE=1\n").unwrap();
+    fs::set_permissions(&rc, fs::Permissions::from_mode(0o600)).unwrap();
+    let dangling_bak = home.path().join(".zshrc.bak");
+    symlink(&victim_file, &dangling_bak).unwrap();
+    let rc_str = rc.to_string_lossy().into_owned();
+
+    let out = run_cw(
+        repo.path(),
+        data.path(),
+        &[
+            "setup",
+            "--shell",
+            "zsh",
+            "--no-start-daemon",
+            "--profile",
+            &rc_str,
+        ],
+    );
+    assert!(out.status.success(), "setup failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        !victim_file.exists(),
+        "R3: cw setup followed dangling .bak symlink and created {}",
+        victim_file.display()
+    );
+    assert!(
+        fs::symlink_metadata(&dangling_bak)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "R3: dangling .bak symlink must not be replaced"
+    );
+    let rc_mode = fs::metadata(&rc).unwrap().permissions().mode() & 0o777;
+    assert_eq!(rc_mode, 0o600, "R2: rc file mode changed from 0600 to {rc_mode:o}");
 }
