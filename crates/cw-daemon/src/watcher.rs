@@ -115,11 +115,9 @@ impl ErrorBackoffState {
 
     pub fn on_catch_up(&mut self) {
         self.pending_rescan = true;
-        self.next_rescan_at = None;
-    }
-
-    pub fn on_live_event(&mut self) {
-        // A1: Live notify events must NEVER reset error backoff state; only a clean reconcile resets.
+        if self.retry_count == 0 {
+            self.next_rescan_at = None;
+        }
     }
 
     pub fn on_clean_reconcile(&mut self) {
@@ -494,7 +492,7 @@ impl WatcherManager {
                 continue;
             }
 
-            ws.rescan.on_live_event();
+            // A1: Live notify events must NEVER reset `ws.rescan` error backoff; only clean reconciles reset.
             ws.debouncer.push(PathBuf::from(rel_path), now);
         }
     }
@@ -560,5 +558,82 @@ fn components_equal(a: Component<'_>, b: Component<'_>) -> bool {
     #[cfg(not(windows))]
     {
         a.as_os_str() == b.as_os_str()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::time::{Duration, Instant};
+
+    use cw_core::config::CwConfig;
+    use cw_core::git::normalize_path;
+    use cw_core::graph::WorkspaceInfo;
+    use notify::event::{DataChange, EventKind, ModifyKind};
+    use notify::Event;
+    use tempfile::TempDir;
+
+    use super::{RawNotifyMsg, WatcherManager};
+    use crate::writer::WriterHandle;
+
+    #[test]
+    fn process_event_does_not_reset_error_backoff_and_catch_up_preserves_slow_poll() {
+        let data = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        fs::create_dir_all(repo.path().join("src")).unwrap();
+        let live_file = repo.path().join("src/live.rs");
+        fs::write(&live_file, "pub fn a() {}\n").unwrap();
+
+        let writer = WriterHandle::spawn(data.path().to_path_buf(), CwConfig::default()).unwrap();
+        let mut mgr = WatcherManager::new();
+        let norm_root = normalize_path(repo.path()).unwrap();
+        mgr.sync_workspaces(
+            &[WorkspaceInfo {
+                id: 1,
+                root_path: norm_root,
+                current_branch: None,
+                paused: false,
+                created_at: 0,
+            }],
+            &writer,
+        );
+
+        let t0 = Instant::now();
+        {
+            let ws = mgr.workspaces.get_mut(&1).expect("workspace attached");
+            ws.rescan.mark_dispatched();
+            let _ = ws.rescan.on_error_retry(t0);
+            assert_eq!(ws.rescan.retry_count, 1);
+            let scheduled = ws.rescan.next_rescan_at.expect("retry timer set");
+
+            // Feed real notify file-modify event through process_event: must NOT reset retry_count or timer.
+            let ev = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+                .add_path(live_file.clone());
+            WatcherManager::process_event(ws, &ev, t0 + Duration::from_millis(500), &writer);
+            assert_eq!(ws.rescan.retry_count, 1);
+            assert_eq!(ws.rescan.next_rescan_at, Some(scheduled));
+        }
+
+        // Feed notify error through drain_raw_events -> on_catch_up(): must keep active backoff timer.
+        let scheduled_before = mgr.workspaces.get(&1).unwrap().rescan.next_rescan_at;
+        mgr.raw_tx
+            .send(RawNotifyMsg {
+                workspace_id: 1,
+                result: Err(notify::Error::generic("overflow")),
+            })
+            .unwrap();
+        mgr.drain_raw_events(&writer);
+
+        let ws_after = mgr.workspaces.get(&1).unwrap();
+        assert!(ws_after.rescan.pending_rescan);
+        assert_eq!(ws_after.rescan.retry_count, 1);
+        assert_eq!(ws_after.rescan.next_rescan_at, scheduled_before);
+
+        drop(mgr);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(writer.shutdown());
     }
 }

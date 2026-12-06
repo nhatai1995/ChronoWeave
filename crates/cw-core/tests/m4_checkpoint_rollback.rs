@@ -979,11 +979,12 @@ fn a2_a5_a7_eol_config_matrix_and_filtered_cap() {
     fs::create_dir_all(repo.path().join("sub")).unwrap();
     fs::write(
         repo.path().join(".gitattributes"),
-        "* text=auto\n*.lf eol=lf\n*.crlf text eol=crlf\n*.dat -text\n*.bin binary\n",
+        "*.txt text=auto\n*.lf eol=lf\n*.crlf text eol=crlf\n*.dat -text\n*.bin binary\n*.huge ident\n",
     )
     .unwrap();
     fs::write(repo.path().join("sub/.gitattributes"), "*.sub eol=crlf\n").unwrap();
 
+    fs::write(repo.path().join("noattr.md"), b"a\nb\n").unwrap();
     fs::write(repo.path().join("plain.txt"), b"a\nb\n").unwrap();
     fs::write(repo.path().join("mixed.txt"), b"a\r\nb\nc\n").unwrap();
     fs::write(repo.path().join("lonecr.txt"), b"alpha\rbeta\ngamma\n").unwrap();
@@ -995,6 +996,7 @@ fn a2_a5_a7_eol_config_matrix_and_filtered_cap() {
     fs::write(repo.path().join("sub/nested.sub"), b"n1\nn2\n").unwrap();
     fs::write(repo.path().join("small.txt"), b"tiny\n").unwrap();
     fs::write(repo.path().join("big.txt"), "Z".repeat(64)).unwrap();
+    fs::write(repo.path().join("huge.huge"), "A".repeat(1_250_000)).unwrap();
 
     for args in [&["add", "."][..], &["commit", "-m", "a5 eol matrix"]] {
         let out = Command::new("git").arg("-C").arg(repo.path()).args(args).output().unwrap();
@@ -1002,6 +1004,7 @@ fn a2_a5_a7_eol_config_matrix_and_filtered_cap() {
     }
 
     let queries: Vec<String> = [
+        "noattr.md",
         "plain.txt",
         "mixed.txt",
         "lonecr.txt",
@@ -1020,7 +1023,9 @@ fn a2_a5_a7_eol_config_matrix_and_filtered_cap() {
         ("true", "native"),
         ("yes", "native"),
         ("1", "native"),
+        ("2", "native"),
         ("on", "native"),
+        ("", "native"),
         ("false", "crlf"),
         ("input", "crlf"),
         ("false", "lf"),
@@ -1043,11 +1048,17 @@ fn a2_a5_a7_eol_config_matrix_and_filtered_cap() {
             );
         }
 
-        if matches!(autocrlf, "true" | "yes" | "1" | "on") {
+        if matches!(autocrlf, "true" | "yes" | "1" | "2" | "on") {
             assert_eq!(
-                batch.get("plain.txt").unwrap().as_deref(),
+                batch.get("noattr.md").unwrap().as_deref(),
                 Some(&b"a\r\nb\r\n"[..]),
-                "A2: autocrlf={autocrlf} must convert plain.txt to CRLF"
+                "A2: autocrlf={autocrlf} must convert noattr.md to CRLF"
+            );
+        } else if autocrlf.is_empty() {
+            assert_eq!(
+                batch.get("noattr.md").unwrap().as_deref(),
+                Some(&b"a\nb\n"[..]),
+                "A2: empty `autocrlf =` must keep noattr.md as LF"
             );
         }
     }
@@ -1060,7 +1071,7 @@ fn a2_a5_a7_eol_config_matrix_and_filtered_cap() {
         read_head_baseline_filtered(&sub_root, "nested.sub").unwrap()
     );
 
-    // A7: streaming filtered fallback respects `max_file_bytes` without loading huge blobs.
+    // A7: streaming filtered fallback respects `max_file_bytes` without hanging or loading > 1 MB blobs.
     assert!(read_head_baseline_filtered_capped(repo.path(), "small.txt", 16)
         .unwrap()
         .is_some());
@@ -1068,4 +1079,17 @@ fn a2_a5_a7_eol_config_matrix_and_filtered_cap() {
         read_head_baseline_filtered_capped(repo.path(), "big.txt", 16).unwrap(),
         None
     );
+
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let repo_clone = repo.path().to_path_buf();
+    std::thread::spawn(move || {
+        let res = read_head_baseline_filtered_capped(&repo_clone, "huge.huge", 4096)
+            .map(|o| o.is_none());
+        let _ = tx.send(res);
+    });
+    let huge_res = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("A7: read_head_baseline_filtered_capped hung on > 1 MB filtered blob")
+        .unwrap();
+    assert!(huge_res, "A7: > 1 MB filtered blob must return Ok(None)");
 }

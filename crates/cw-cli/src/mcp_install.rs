@@ -10,9 +10,24 @@ pub fn install_mcp(
     dry_run: bool,
     global: bool,
     workspace: Option<&Path>,
+    allow_bare_mcp: bool,
 ) -> Result<(), String> {
     let client_low = client.to_ascii_lowercase();
-    let mcp_cmd = resolve_mcp_exe_path();
+    let mcp_cmd = match find_mcp_exe_absolute() {
+        Some(abs) => abs.to_string_lossy().into_owned(),
+        None if allow_bare_mcp => {
+            eprintln!(
+                "WARNING: could not resolve absolute path for chronoweave-mcp; falling back to bare `chronoweave-mcp` on PATH."
+            );
+            "chronoweave-mcp".to_string()
+        }
+        None => {
+            return Err(
+                "cannot resolve absolute path for `chronoweave-mcp`; build/install chronoweave-mcp alongside `cw` (or on an absolute PATH entry), or pass `--allow-bare-mcp`"
+                    .to_string(),
+            );
+        }
+    };
     let explicit_ws = workspace
         .map(|w| resolve_workspace_root(Some(w)))
         .transpose()
@@ -140,7 +155,7 @@ pub(crate) fn find_mcp_exe_absolute() -> Option<PathBuf> {
     }
     if let Some(path_env) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_env) {
-            if dir.as_os_str().is_empty() {
+            if dir.as_os_str().is_empty() || !dir.is_absolute() {
                 continue;
             }
             let cand = dir.join(bin_name);
@@ -153,12 +168,6 @@ pub(crate) fn find_mcp_exe_absolute() -> Option<PathBuf> {
         }
     }
     None
-}
-
-pub(crate) fn resolve_mcp_exe_path() -> String {
-    find_mcp_exe_absolute()
-        .map(|p| dunce::simplified(&p).to_string_lossy().into_owned())
-        .unwrap_or_else(|| "chronoweave-mcp".to_string())
 }
 
 fn root_string(path: &Path) -> String {

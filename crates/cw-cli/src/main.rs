@@ -197,6 +197,8 @@ enum McpAction {
         global: bool,
         #[arg(long)]
         workspace: Option<PathBuf>,
+        #[arg(long)]
+        allow_bare_mcp: bool,
     },
 }
 
@@ -263,11 +265,13 @@ fn main() {
                 dry_run,
                 global,
                 workspace,
+                allow_bare_mcp,
             } => run_unit(mcp_install::install_mcp(
                 &client,
                 dry_run,
                 global,
                 workspace.as_deref(),
+                allow_bare_mcp,
             )),
         },
         Commands::Plugin { action } => match action {

@@ -666,6 +666,7 @@ pub fn read_head_baseline_filtered_capped(
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let mut buf = Vec::new();
+    let mut exceeded = false;
 
     let err_buf = std::thread::scope(|s| {
         let err_reader = s.spawn(move || {
@@ -679,12 +680,15 @@ pub fn read_head_baseline_filtered_capped(
         if let Some(sout) = stdout {
             let limit = (max_file_bytes as u64).saturating_add(1);
             let _ = sout.take(limit).read_to_end(&mut buf);
+            exceeded = buf.len() > max_file_bytes;
+        }
+        if exceeded {
+            let _ = child.kill();
         }
         err_reader.join().unwrap_or_default()
     });
 
-    if buf.len() > max_file_bytes {
-        let _ = child.kill();
+    if exceeded {
         let _ = child.wait();
         return Ok(None);
     }
@@ -911,7 +915,7 @@ fn read_git_eol_config(repo_root: &Path) -> (CoreAutocrlf, CoreEol) {
         .arg("--no-optional-locks")
         .arg("-C")
         .arg(repo_root)
-        .args(["config", "--get-regexp", r"^core\.(autocrlf|eol)$"])
+        .args(["config", "--get-regexp", "--null", r"^core\.(autocrlf|eol)$"])
         .stderr(Stdio::null())
         .output()
     else {
@@ -922,26 +926,32 @@ fn read_git_eol_config(repo_root: &Path) -> (CoreAutocrlf, CoreEol) {
         return (autocrlf, core_eol);
     }
 
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let trimmed = line.trim();
-        let (key, val) = match trimmed.split_once(char::is_whitespace) {
-            Some((k, v)) => (k, v.trim()),
-            None => (trimmed, ""),
+    for raw in out.stdout.split(|&b| b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let rec = String::from_utf8_lossy(raw);
+        let (key, val_opt) = match rec.split_once('\n') {
+            Some((k, v)) => (k.trim(), Some(v.trim())),
+            None => (rec.trim(), None),
         };
         if key.eq_ignore_ascii_case("core.autocrlf") {
-            autocrlf = if val.is_empty()
-                || val.eq_ignore_ascii_case("true")
-                || val.eq_ignore_ascii_case("yes")
-                || val.eq_ignore_ascii_case("on")
-                || val == "1"
-            {
-                CoreAutocrlf::True
-            } else if val.eq_ignore_ascii_case("input") {
-                CoreAutocrlf::Input
-            } else {
-                CoreAutocrlf::False
+            autocrlf = match val_opt {
+                None => CoreAutocrlf::True,
+                Some("") => CoreAutocrlf::False,
+                Some(val)
+                    if val.eq_ignore_ascii_case("true")
+                        || val.eq_ignore_ascii_case("yes")
+                        || val.eq_ignore_ascii_case("on")
+                        || val.parse::<i64>().is_ok_and(|n| n != 0) =>
+                {
+                    CoreAutocrlf::True
+                }
+                Some(val) if val.eq_ignore_ascii_case("input") => CoreAutocrlf::Input,
+                _ => CoreAutocrlf::False,
             };
         } else if key.eq_ignore_ascii_case("core.eol") {
+            let val = val_opt.unwrap_or("");
             core_eol = if val.eq_ignore_ascii_case("crlf") {
                 CoreEol::Crlf
             } else if val.eq_ignore_ascii_case("lf") {

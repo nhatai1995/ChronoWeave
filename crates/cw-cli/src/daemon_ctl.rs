@@ -1,6 +1,6 @@
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::{Command, Stdio};
@@ -445,6 +445,8 @@ pub fn spawn_daemon_hidden(dir: &Path) -> Result<DaemonResponse, String> {
     let bin = find_daemon_binary()
         .ok_or_else(|| "chronoweave-daemon binary not found alongside cw".to_string())?;
 
+    let spawned_at = SystemTime::now();
+
     #[cfg(windows)]
     let proc_guard = spawn_detached_zero_handles(&bin, dir)?;
 
@@ -461,6 +463,7 @@ pub fn spawn_daemon_hidden(dir: &Path) -> Result<DaemonResponse, String> {
     };
 
     let deadline = Instant::now() + Duration::from_millis(3000);
+    let mut child_exited_zero = false;
     while Instant::now() < deadline {
         match send_daemon_request_detailed(dir, &DaemonRequest::Ping, 200) {
             Ok(resp) if resp.ok => {
@@ -473,35 +476,42 @@ pub fn spawn_daemon_hidden(dir: &Path) -> Result<DaemonResponse, String> {
             _ => {}
         }
 
-        #[cfg(windows)]
-        let exited = check_proc_exited(&proc_guard);
-        #[cfg(not(windows))]
-        let exited = child
-            .try_wait()
-            .ok()
-            .flatten()
-            .map(|st| st.code().unwrap_or(1) as u32);
+        if !child_exited_zero {
+            #[cfg(windows)]
+            let exited = check_proc_exited(&proc_guard);
+            #[cfg(not(windows))]
+            let exited = child
+                .try_wait()
+                .ok()
+                .flatten()
+                .map(|st| st.code().unwrap_or(1) as u32);
 
-        if let Some(exit_code) = exited {
-            if exit_code == 0 {
-                if let Ok(resp) = send_daemon_request_detailed(dir, &DaemonRequest::Ping, 200) {
-                    if resp.ok {
-                        warn_if_version_mismatch(&resp);
-                        return Ok(resp);
-                    }
+            if let Some(exit_code) = exited {
+                if exit_code == 0 {
+                    // Singleton peer may still be binding its pipe; keep polling until `deadline`.
+                    child_exited_zero = true;
+                } else {
+                    thread::sleep(Duration::from_millis(20));
+                    let detail = read_latest_daemon_error_line(dir, spawned_at)
+                        .map(|line| format!(" ({line})"))
+                        .unwrap_or_default();
+                    return Err(format!(
+                        "chronoweave-daemon exited early with exit code {exit_code}{detail}; check logs in {}",
+                        dir.join("logs").display()
+                    ));
                 }
             }
-            thread::sleep(Duration::from_millis(20));
-            let detail = read_latest_daemon_error_line(dir)
-                .map(|line| format!(" ({line})"))
-                .unwrap_or_default();
-            return Err(format!(
-                "chronoweave-daemon exited early with exit code {exit_code}{detail}; check logs in {}",
-                dir.join("logs").display()
-            ));
         }
 
         thread::sleep(Duration::from_millis(50));
+    }
+
+    if child_exited_zero {
+        return Err(format!(
+            "chronoweave-daemon exited early with exit code 0 but pipe {} did not respond; check logs in {}",
+            pipe_full_path(dir),
+            dir.join("logs").display()
+        ));
     }
 
     Err(format!(
@@ -528,7 +538,11 @@ fn check_proc_exited(guard: &ProcHandleGuard) -> Option<u32> {
     }
 }
 
-fn read_latest_daemon_error_line(dir: &Path) -> Option<String> {
+fn read_latest_daemon_error_line(dir: &Path, spawned_at: SystemTime) -> Option<String> {
+    const MAX_LOG_TAIL_BYTES: u64 = 64 * 1024;
+    let cutoff = spawned_at
+        .checked_sub(Duration::from_secs(2))
+        .unwrap_or(UNIX_EPOCH);
     let logs_dir = dir.join("logs");
     let newest = fs::read_dir(&logs_dir)
         .ok()?
@@ -536,13 +550,28 @@ fn read_latest_daemon_error_line(dir: &Path) -> Option<String> {
         .filter(|e| e.path().is_file())
         .filter_map(|e| {
             let mtime = e.metadata().ok()?.modified().ok()?;
-            Some((mtime, e.path()))
+            if mtime >= cutoff {
+                Some((mtime, e.path()))
+            } else {
+                None
+            }
         })
         .max_by_key(|(mtime, _)| *mtime)?
         .1;
 
-    let raw = fs::read_to_string(newest).ok()?;
-    let line = raw
+    let mut file = File::open(newest).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(MAX_LOG_TAIL_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::with_capacity((len - start) as usize);
+    file.read_to_end(&mut bytes).ok()?;
+
+    let raw = String::from_utf8_lossy(&bytes);
+    let scope = match raw.rfind("starting chronoweave-daemon") {
+        Some(pos) => &raw[pos..],
+        None => &raw,
+    };
+    let line = scope
         .lines()
         .rev()
         .find(|l| l.contains(" ERROR ") || l.contains("error:"))?;

@@ -618,15 +618,36 @@ async fn m31_f3_writer_reconcile_queues_followup_without_watcher() {
         w1.reconcile_workspace(ws_id, r1, 1_780_000_001_000).await
     });
 
-    // Wait briefly so CtrlCmd 1 runs `collect_reconcile_candidates` and enters slice 1, then send
-    // CtrlCmd 2 (`second`), which returns `Ok(0)` immediately once queued_match marks `rescan_after_finish`.
-    tokio::time::sleep(Duration::from_millis(5)).await;
+    // Wait deterministically until slice 1 has committed (>= 64 files) so ActiveReconcile is proven
+    // mid-flight with 9+ slices remaining, then submit CtrlCmd 2 (`second`) -> guaranteed `Ok(0)`.
+    let mut slice1_started = false;
+    for _ in 0..200 {
+        let conn = open_db(&db_path).unwrap();
+        let cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM file_revisions WHERE rel_path LIKE 'src/f3/%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if cnt >= 64 {
+            slice1_started = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(slice1_started, "F3 setup: initial reconcile never started slice 1");
+
     let second = writer
         .reconcile_workspace(ws_id, repo.path().to_path_buf(), 1_780_000_002_000)
         .await
         .unwrap();
-    // Write `missed_after_snapshot.rs` AFTER CtrlCmd 2 returned (so CtrlCmd 1's candidate snapshot
-    // has definitely already been taken).
+    assert_eq!(
+        second, 0,
+        "F3: second reconcile sent mid-flight must return Ok(0) immediately via queued_match"
+    );
+
+    // Write `missed_after_snapshot.rs` AFTER CtrlCmd 2 returned (CtrlCmd 1's candidate list is frozen).
     fs::write(
         repo.path().join("src/missed_after_snapshot.rs"),
         "pub fn missed() -> i32 { 77 }\n",
@@ -636,23 +657,18 @@ async fn m31_f3_writer_reconcile_queues_followup_without_watcher() {
     assert!(first >= 640, "expected first reconcile to capture >= 640 files, got {first}");
 
     let followups = writer.take_rescan_requests();
-    if second == 0 {
-        assert!(
-            followups.contains(&(ws_id, RescanReason::CatchUp)),
-            "F3: queued second reconcile during active pass must emit RescanReason::CatchUp, got {followups:?}"
-        );
-        let pass2 = writer
-            .reconcile_workspace(ws_id, repo.path().to_path_buf(), 1_780_000_003_000)
-            .await
-            .unwrap();
-        assert!(pass2 >= 1, "expected F3 follow-up pass to capture missed_after_snapshot.rs, got {pass2}");
-    } else {
-        // Fallback only if first reconcile finished completely before CtrlCmd 2 arrived.
-        let _ = writer
-            .reconcile_workspace(ws_id, repo.path().to_path_buf(), 1_780_000_003_000)
-            .await
-            .unwrap();
-    }
+    assert!(
+        followups.contains(&(ws_id, RescanReason::CatchUp)),
+        "F3: queued second reconcile during active pass must emit RescanReason::CatchUp, got {followups:?}"
+    );
+    let pass2 = writer
+        .reconcile_workspace(ws_id, repo.path().to_path_buf(), 1_780_000_003_000)
+        .await
+        .unwrap();
+    assert!(
+        pass2 >= 1,
+        "expected F3 follow-up pass to capture missed_after_snapshot.rs, got {pass2}"
+    );
 
     {
         let conn = open_db(&db_path).unwrap();
@@ -691,9 +707,9 @@ async fn m31_f4_error_backoff_state_machine_and_r6_locked_file_peer() {
             delay_ms: 3000
         }
     );
-    // Live file events and redundant ErrorRetry signals while timer is pending must NOT reset or escalate!
-    for _ in 0..10 {
-        state.on_live_event();
+    // Redundant ErrorRetry and CatchUp signals while backoff timer is active must NOT reset or escalate!
+    for _ in 0..5 {
+        state.on_catch_up();
         assert_eq!(state.on_error_retry(t0 + Duration::from_millis(500)), ErrorBackoffLog::None);
     }
     assert_eq!(state.retry_count, 1);
@@ -723,23 +739,30 @@ async fn m31_f4_error_backoff_state_machine_and_r6_locked_file_peer() {
         ErrorBackoffLog::EnteredSlowPoll { delay_ms: 300_000 }
     );
     assert!(state.pending_rescan);
-    assert_eq!(state.next_rescan_at, Some(now + Duration::from_millis(300_000)));
+    let slow_due = now + Duration::from_millis(300_000);
+    assert_eq!(state.next_rescan_at, Some(slow_due));
+
+    // Important #2: CatchUp during slow-poll MUST preserve slow_due (never bypass 5m slow-poll timer).
+    state.on_catch_up();
+    assert_eq!(state.next_rescan_at, Some(slow_due));
 
     // Subsequent slow-poll intervals stay at 5m and only emit DebugRetry.
     state.mark_dispatched();
     assert_eq!(
-        state.on_error_retry(now + Duration::from_millis(300_000)),
+        state.on_error_retry(slow_due),
         ErrorBackoffLog::DebugRetry {
             retry: 7,
             delay_ms: 300_000
         }
     );
 
-    // Clean reconcile resets all backoff counters and log flags.
+    // Clean reconcile resets all backoff counters and log flags; then CatchUp clears next_rescan_at.
     state.on_clean_reconcile();
     assert_eq!(state.retry_count, 0);
     assert!(!state.backoff_logged);
     assert!(!state.slow_poll_logged);
+    state.on_catch_up();
+    assert_eq!(state.next_rescan_at, None);
 
     // Live daemon R6 test: locked file must not block capture of peer files.
     let data = TempDir::new().unwrap();

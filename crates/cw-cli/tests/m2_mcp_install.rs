@@ -55,7 +55,13 @@ fn mcp_install_supports_generic_dry_run_and_idempotent_claude_code_merge() {
     let gen_out = run_cw(repo, data_dir, &["mcp", "install", "--client", "generic-json"]);
     assert!(gen_out.status.success());
     let gen_val: Value = serde_json::from_slice(&gen_out.stdout).unwrap();
-    assert!(gen_val["mcpServers"]["chronoweave"]["command"].is_string());
+    let mcp_cmd = gen_val["mcpServers"]["chronoweave"]["command"]
+        .as_str()
+        .unwrap();
+    assert!(
+        Path::new(mcp_cmd).is_absolute(),
+        "A6: cw mcp install must resolve an absolute chronoweave-mcp path, got `{mcp_cmd}`"
+    );
 
     // 2. claude-code --dry-run does not create .mcp.json
     let dry_out = run_cw(
