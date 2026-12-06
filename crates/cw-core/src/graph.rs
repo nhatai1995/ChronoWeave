@@ -12,7 +12,7 @@ use crate::db::{
 };
 use crate::extractor::{extract_errors, extract_mentioned_paths, format_extracted_errors};
 use crate::git::{
-    head_tail_excerpt, is_cwignored, read_cwignore, read_head_baseline_filtered,
+    head_tail_excerpt, is_cwignored, read_cwignore, read_head_baseline_filtered_capped,
     read_head_baselines_batch_capped, resolve_safe_workspace_rel_path, strip_ansi,
 };
 use crate::redactor::SecretRedactor;
@@ -1270,7 +1270,7 @@ fn resolve_prev_blob_hash(
         return Ok(hash_opt);
     }
 
-    match read_head_baseline_filtered(workspace_root, norm_path) {
+    match read_head_baseline_filtered_capped(workspace_root, norm_path, cas.max_file_bytes()) {
         Ok(Some(bytes)) => cas.put_bytes(norm_path, &bytes),
         Ok(None) | Err(_) => Ok(None),
     }

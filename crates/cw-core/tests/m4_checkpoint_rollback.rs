@@ -12,7 +12,8 @@ use cw_core::db::{init_db, open_db, register_workspace};
 use cw_core::gc::run_gc_with_grace;
 use cw_core::git::{
     is_gitignored, normalize_path, read_gitignore_rules, read_head_baseline_filtered,
-    read_head_baselines_batch, read_head_baselines_batch_capped,
+    read_head_baseline_filtered_capped, read_head_baselines_batch,
+    read_head_baselines_batch_capped,
 };
 use cw_core::graph::{
     capture_file_revision, capture_file_revisions_batch, reconcile_workspace_offline_changes,
@@ -897,6 +898,45 @@ fn m31_numeric_checkpoint_label_and_checkpoint_cap_check() {
     .unwrap();
     assert_eq!(rb_hash_id.checkpoint_id, cp.id);
 
+    // N1 ambiguity guard: create checkpoint #2 with numeric label `"1"`, colliding with id #1.
+    fs::write(repo.path().join("src/lib.rs"), "pub fn collision_target() -> i32 { 2 }\r\n").unwrap();
+    let cp2 = create_checkpoint(&mut conn, &cas, ws_id, repo.path(), "1", now_ms + 250).unwrap();
+    assert_eq!(cp2.id, 2);
+    let ambig = rollback_checkpoint(
+        &mut conn,
+        &cas,
+        ws_id,
+        repo.path(),
+        Some("1"),
+        &RollbackOptions {
+            dry_run: false,
+            force: false,
+            create_safety_checkpoint: false,
+        },
+        now_ms + 260,
+    )
+    .unwrap_err();
+    assert_eq!(ambig.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(
+        ambig.to_string().contains("ambiguous"),
+        "expected ambiguity error, got: {ambig}"
+    );
+    let exact_id = rollback_checkpoint(
+        &mut conn,
+        &cas,
+        ws_id,
+        repo.path(),
+        Some("#1"),
+        &RollbackOptions {
+            dry_run: false,
+            force: false,
+            create_safety_checkpoint: false,
+        },
+        now_ms + 270,
+    )
+    .unwrap();
+    assert_eq!(exact_id.checkpoint_id, 1);
+
     // Cap check: 4 dirty files + 1 oversized file under tight limit (max_entries = 2, max_bytes = 512).
     for i in 0..4 {
         fs::write(
@@ -921,4 +961,111 @@ fn m31_numeric_checkpoint_label_and_checkpoint_cap_check() {
     assert!(capped_cp.cap_exceeded);
     assert_eq!(capped_cp.file_count, 2);
     assert!(capped_cp.skipped_files >= 3);
+}
+
+#[test]
+fn a2_a5_a7_eol_config_matrix_and_filtered_cap() {
+    let repo = TempDir::new().unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.email", "dev@example.com"],
+        &["config", "user.name", "Dev"],
+        &["config", "core.autocrlf", "false"],
+    ] {
+        let out = Command::new("git").arg("-C").arg(repo.path()).args(args).output().unwrap();
+        assert!(out.status.success());
+    }
+
+    fs::create_dir_all(repo.path().join("sub")).unwrap();
+    fs::write(
+        repo.path().join(".gitattributes"),
+        "* text=auto\n*.lf eol=lf\n*.crlf text eol=crlf\n*.dat -text\n*.bin binary\n",
+    )
+    .unwrap();
+    fs::write(repo.path().join("sub/.gitattributes"), "*.sub eol=crlf\n").unwrap();
+
+    fs::write(repo.path().join("plain.txt"), b"a\nb\n").unwrap();
+    fs::write(repo.path().join("mixed.txt"), b"a\r\nb\nc\n").unwrap();
+    fs::write(repo.path().join("lonecr.txt"), b"alpha\rbeta\ngamma\n").unwrap();
+    fs::write(repo.path().join("with space.txt"), b"sp1\nsp2\n").unwrap();
+    fs::write(repo.path().join("explicit.lf"), b"lf1\nlf2\n").unwrap();
+    fs::write(repo.path().join("explicit.crlf"), b"a\rb\nc\n").unwrap();
+    fs::write(repo.path().join("forced_bin.dat"), b"d1\nd2\n").unwrap();
+    fs::write(repo.path().join("macro_bin.bin"), b"m1\nm2\n").unwrap();
+    fs::write(repo.path().join("sub/nested.sub"), b"n1\nn2\n").unwrap();
+    fs::write(repo.path().join("small.txt"), b"tiny\n").unwrap();
+    fs::write(repo.path().join("big.txt"), "Z".repeat(64)).unwrap();
+
+    for args in [&["add", "."][..], &["commit", "-m", "a5 eol matrix"]] {
+        let out = Command::new("git").arg("-C").arg(repo.path()).args(args).output().unwrap();
+        assert!(out.status.success());
+    }
+
+    let queries: Vec<String> = [
+        "plain.txt",
+        "mixed.txt",
+        "lonecr.txt",
+        "with space.txt",
+        "explicit.lf",
+        "explicit.crlf",
+        "forced_bin.dat",
+        "macro_bin.bin",
+        "sub/nested.sub",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    for (autocrlf, core_eol) in [
+        ("true", "native"),
+        ("yes", "native"),
+        ("1", "native"),
+        ("on", "native"),
+        ("false", "crlf"),
+        ("input", "crlf"),
+        ("false", "lf"),
+    ] {
+        for cfg in [
+            ["config", "core.autocrlf", autocrlf],
+            ["config", "core.eol", core_eol],
+        ] {
+            let out = Command::new("git").arg("-C").arg(repo.path()).args(cfg).output().unwrap();
+            assert!(out.status.success());
+        }
+
+        let batch = read_head_baselines_batch(repo.path(), &queries).unwrap();
+        for q in &queries {
+            let expected = read_head_baseline_filtered(repo.path(), q).unwrap();
+            assert_eq!(
+                batch.get(q).cloned().unwrap_or(None),
+                expected,
+                "A5 mismatch for autocrlf={autocrlf} core.eol={core_eol} path={q}"
+            );
+        }
+
+        if matches!(autocrlf, "true" | "yes" | "1" | "on") {
+            assert_eq!(
+                batch.get("plain.txt").unwrap().as_deref(),
+                Some(&b"a\r\nb\r\n"[..]),
+                "A2: autocrlf={autocrlf} must convert plain.txt to CRLF"
+            );
+        }
+    }
+
+    // Subdirectory invocation (`repo_root/sub`) must also match `read_head_baseline_filtered`.
+    let sub_root = repo.path().join("sub");
+    let sub_batch = read_head_baselines_batch(&sub_root, &["nested.sub".to_string()]).unwrap();
+    assert_eq!(
+        sub_batch.get("nested.sub").cloned().unwrap_or(None),
+        read_head_baseline_filtered(&sub_root, "nested.sub").unwrap()
+    );
+
+    // A7: streaming filtered fallback respects `max_file_bytes` without loading huge blobs.
+    assert!(read_head_baseline_filtered_capped(repo.path(), "small.txt", 16)
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        read_head_baseline_filtered_capped(repo.path(), "big.txt", 16).unwrap(),
+        None
+    );
 }

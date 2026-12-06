@@ -639,32 +639,74 @@ pub fn read_head_baseline_filtered(
     repo_root: &Path,
     rel_path: &str,
 ) -> io::Result<Option<Vec<u8>>> {
-    let git_rel = rel_path.replace('\\', "/");
-    let spec = format!("HEAD:{git_rel}");
-    let output = Command::new("git")
+    read_head_baseline_filtered_capped(repo_root, rel_path, 16 * 1024 * 1024)
+}
+
+/// Bounded streaming variant of `read_head_baseline_filtered` (`A7`): caps stdout allocation at
+/// `max_file_bytes + 1` and terminates the child early if exceeded, returning `Ok(None)`.
+pub fn read_head_baseline_filtered_capped(
+    repo_root: &Path,
+    rel_path: &str,
+    max_file_bytes: usize,
+) -> io::Result<Option<Vec<u8>>> {
+    let git_rel_raw = rel_path.replace('\\', "/");
+    let git_rel = git_rel_raw.trim_start_matches("./").trim_start_matches('/');
+    // Prefix `./` so `<rev>:./<path>` resolves relative to `repo_root` even when `repo_root`
+    // is a subdirectory workspace rather than the top-level Git root (A5).
+    let spec = format!("HEAD:./{git_rel}");
+    let mut child = Command::new("git")
         .arg("--no-optional-locks")
         .arg("-C")
         .arg(repo_root)
         .args(["cat-file", "--filters", &spec])
-        .output()?;
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
 
-    if output.status.success() {
-        return Ok(Some(output.stdout));
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let mut buf = Vec::new();
+
+    let err_buf = std::thread::scope(|s| {
+        let err_reader = s.spawn(move || {
+            let mut local_err = Vec::new();
+            if let Some(serr) = stderr {
+                let _ = serr.take(4096).read_to_end(&mut local_err);
+            }
+            local_err
+        });
+
+        if let Some(sout) = stdout {
+            let limit = (max_file_bytes as u64).saturating_add(1);
+            let _ = sout.take(limit).read_to_end(&mut buf);
+        }
+        err_reader.join().unwrap_or_default()
+    });
+
+    if buf.len() > max_file_bytes {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(None);
     }
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let missing_in_head = stderr.contains("does not exist in 'HEAD'")
-        || stderr.contains("exists on disk, but not in 'HEAD'")
-        || stderr.contains("Not a valid object name HEAD")
-        || stderr.contains("Not a valid object name")
-        || stderr.contains("bad file");
+    let status = child.wait()?;
+    if status.success() {
+        return Ok(Some(buf));
+    }
+
+    let stderr_str = String::from_utf8_lossy(&err_buf);
+    let missing_in_head = stderr_str.contains("does not exist in 'HEAD'")
+        || stderr_str.contains("exists on disk, but not in 'HEAD'")
+        || stderr_str.contains("Not a valid object name HEAD")
+        || stderr_str.contains("Not a valid object name")
+        || stderr_str.contains("bad file");
 
     if missing_in_head {
         Ok(None)
     } else {
         Err(io::Error::other(format!(
             "git cat-file --filters failed: {}",
-            stderr.trim()
+            stderr_str.trim()
         )))
     }
 }
@@ -776,7 +818,7 @@ fn load_head_tree_cached(repo_root: &Path) -> io::Result<Option<Arc<CachedHeadTr
         .arg("--no-optional-locks")
         .arg("-C")
         .arg(repo_root)
-        .args(["ls-tree", "-r", "-z", "HEAD"])
+        .args(["ls-tree", "-r", "-z", &head_oid])
         .stderr(Stdio::null())
         .output()?;
 
@@ -882,12 +924,17 @@ fn read_git_eol_config(repo_root: &Path) -> (CoreAutocrlf, CoreEol) {
 
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let trimmed = line.trim();
-        let Some((key, val)) = trimmed.split_once(char::is_whitespace) else {
-            continue;
+        let (key, val) = match trimmed.split_once(char::is_whitespace) {
+            Some((k, v)) => (k, v.trim()),
+            None => (trimmed, ""),
         };
-        let val = val.trim();
         if key.eq_ignore_ascii_case("core.autocrlf") {
-            autocrlf = if val.eq_ignore_ascii_case("true") {
+            autocrlf = if val.is_empty()
+                || val.eq_ignore_ascii_case("true")
+                || val.eq_ignore_ascii_case("yes")
+                || val.eq_ignore_ascii_case("on")
+                || val == "1"
+            {
                 CoreAutocrlf::True
             } else if val.eq_ignore_ascii_case("input") {
                 CoreAutocrlf::Input
@@ -1067,9 +1114,8 @@ pub fn read_head_baselines_batch_capped(
         }
         Err(_) => {
             for rel in rel_paths {
-                let capped = read_head_baseline_filtered(repo_root, rel)
-                    .unwrap_or(None)
-                    .filter(|b| b.len() <= max_file_bytes);
+                let capped = read_head_baseline_filtered_capped(repo_root, rel, max_file_bytes)
+                    .unwrap_or(None);
                 results.insert(rel.clone(), capped);
             }
             return Ok(results);
@@ -1101,9 +1147,9 @@ pub fn read_head_baselines_batch_capped(
         Ok(m) => m,
         Err(_) => {
             for (rel, _, orig_git_path) in matched {
-                let capped = read_head_baseline_filtered(repo_root, &orig_git_path)
-                    .unwrap_or(None)
-                    .filter(|b| b.len() <= max_file_bytes);
+                let capped =
+                    read_head_baseline_filtered_capped(repo_root, &orig_git_path, max_file_bytes)
+                        .unwrap_or(None);
                 results.insert(rel, capped);
             }
             return Ok(results);
@@ -1127,9 +1173,8 @@ pub fn read_head_baselines_batch_capped(
     }
 
     for (rel, orig_git_path) in fallback_items {
-        let capped = read_head_baseline_filtered(repo_root, &orig_git_path)
-            .unwrap_or(None)
-            .filter(|b| b.len() <= max_file_bytes);
+        let capped = read_head_baseline_filtered_capped(repo_root, &orig_git_path, max_file_bytes)
+            .unwrap_or(None);
         results.insert(rel, capped);
     }
 
@@ -1164,9 +1209,9 @@ pub fn read_head_baselines_batch_capped(
         Ok(c) => c,
         Err(_) => {
             for (rel, _, orig_git_path, _) in batch_items {
-                let capped = read_head_baseline_filtered(repo_root, &orig_git_path)
-                    .unwrap_or(None)
-                    .filter(|b| b.len() <= max_file_bytes);
+                let capped =
+                    read_head_baseline_filtered_capped(repo_root, &orig_git_path, max_file_bytes)
+                        .unwrap_or(None);
                 results.insert(rel, capped);
             }
             return Ok(results);
@@ -1250,9 +1295,9 @@ pub fn read_head_baselines_batch_capped(
                 results.insert(rel, None);
             }
             None => {
-                let capped = read_head_baseline_filtered(repo_root, &orig_git_path)
-                    .unwrap_or(None)
-                    .filter(|b| b.len() <= max_file_bytes);
+                let capped =
+                    read_head_baseline_filtered_capped(repo_root, &orig_git_path, max_file_bytes)
+                        .unwrap_or(None);
                 results.insert(rel, capped);
             }
         }

@@ -295,8 +295,7 @@ pub fn delete_checkpoint(
     workspace_id: i64,
     target: &str,
 ) -> io::Result<CheckpointSummary> {
-    let cp = resolve_checkpoint_target(conn, workspace_id, Some(target))
-        .map_err(|e| io::Error::other(e.to_string()))?
+    let cp = resolve_checkpoint_target(conn, workspace_id, Some(target))?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("checkpoint `{target}` not found")))?;
 
     with_immediate_tx(conn, |tx| {
@@ -430,8 +429,7 @@ pub fn rollback_checkpoint(
     opts: &RollbackOptions,
     now_ms: i64,
 ) -> io::Result<RollbackReport> {
-    let cp = resolve_checkpoint_target(conn, workspace_id, target)
-        .map_err(|e| io::Error::other(e.to_string()))?
+    let cp = resolve_checkpoint_target(conn, workspace_id, target)?
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
@@ -679,7 +677,7 @@ fn resolve_checkpoint_target(
     conn: &Connection,
     workspace_id: i64,
     target: Option<&str>,
-) -> rusqlite::Result<Option<CheckpointSummary>> {
+) -> io::Result<Option<CheckpointSummary>> {
     let map_row = |row: &rusqlite::Row<'_>| {
         Ok(CheckpointSummary {
             id: row.get(0)?,
@@ -698,7 +696,8 @@ fn resolve_checkpoint_target(
                 params![workspace_id],
                 map_row,
             )
-            .optional();
+            .optional()
+            .map_err(|e| io::Error::other(e.to_string()));
     };
 
     if let Some(id_str) = raw.strip_prefix('#') {
@@ -710,22 +709,44 @@ fn resolve_checkpoint_target(
                     params![workspace_id, id],
                     map_row,
                 )
-                .optional();
+                .optional()
+                .map_err(|e| io::Error::other(e.to_string()));
         }
     }
 
     if let Ok(id) = raw.parse::<i64>() {
-        if let Some(found) = conn
+        let by_id = conn
             .query_row(
                 "SELECT id, label, manifest_hash, created_at
                  FROM checkpoints WHERE workspace_id = ?1 AND id = ?2",
                 params![workspace_id, id],
                 map_row,
             )
-            .optional()?
-        {
-            return Ok(Some(found));
-        }
+            .optional()
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        let by_label = conn
+            .query_row(
+                "SELECT id, label, manifest_hash, created_at
+                 FROM checkpoints WHERE workspace_id = ?1 AND label = ?2
+                 ORDER BY id DESC LIMIT 1",
+                params![workspace_id, raw],
+                map_row,
+            )
+            .optional()
+            .map_err(|e| io::Error::other(e.to_string()))?;
+
+        return match (by_id, by_label) {
+            (Some(id_cp), Some(lbl_cp)) if id_cp.id != lbl_cp.id => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "ambiguous checkpoint target `{raw}`: matches id #{} (label=`{}`) and checkpoint #{} (label=`{raw}`); pass `#{}` to select by id",
+                    id_cp.id, id_cp.label, lbl_cp.id, id_cp.id
+                ),
+            )),
+            (Some(id_cp), _) => Ok(Some(id_cp)),
+            (None, Some(lbl_cp)) => Ok(Some(lbl_cp)),
+            (None, None) => Ok(None),
+        };
     }
 
     conn.query_row(
@@ -736,6 +757,7 @@ fn resolve_checkpoint_target(
         map_row,
     )
     .optional()
+    .map_err(|e| io::Error::other(e.to_string()))
 }
 
 fn write_file_atomic_with_retry(target: &Path, bytes: &[u8]) -> io::Result<()> {
