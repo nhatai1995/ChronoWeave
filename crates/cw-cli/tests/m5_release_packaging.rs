@@ -88,13 +88,12 @@ fn windows_install_ps1_verifies_sha256_installs_and_rejects_tampered_checksum() 
     fs::write(stage.path().join("README.md"), b"# ChronoWeave\n").unwrap();
     fs::write(stage.path().join("NOTICE"), b"MIT\n").unwrap();
 
-    // Compress-Archive + real SHA256SUMS.txt using PowerShell.
+    // Compress-Archive + real SHA256 using PowerShell (single-quoted args only),
+    // then write SHA256SUMS.txt directly from Rust to avoid -Command quoting quirks.
+    let stage_glob = stage.path().join("*").to_string_lossy().replace('\'', "''");
+    let archive_ps = archive_path.to_string_lossy().replace('\'', "''");
     let pack_cmd = format!(
-        "$ProgressPreference = 'SilentlyContinue'; Compress-Archive -Path '{}' -DestinationPath '{}' -Force; $h = (Get-FileHash -Path '{}' -Algorithm SHA256).Hash.ToLowerInvariant(); Set-Content -NoNewline -Path '{}' -Value \"$h  {archive_name}`n\"",
-        stage.path().join("*").display(),
-        archive_path.display(),
-        archive_path.display(),
-        dist.path().join("SHA256SUMS.txt").display(),
+        "$ProgressPreference = 'SilentlyContinue'; Compress-Archive -Path '{stage_glob}' -DestinationPath '{archive_ps}' -Force; (Get-FileHash -Path '{archive_ps}' -Algorithm SHA256).Hash.ToLowerInvariant()"
     );
     let pack = Command::new("powershell")
         .args(["-NoProfile", "-Command", &pack_cmd])
@@ -102,9 +101,21 @@ fn windows_install_ps1_verifies_sha256_installs_and_rejects_tampered_checksum() 
         .expect("pack zip");
     assert!(
         pack.status.success(),
-        "Compress-Archive failed: {}",
+        "Compress-Archive failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&pack.stdout),
         String::from_utf8_lossy(&pack.stderr)
     );
+    let hash = String::from_utf8_lossy(&pack.stdout).trim().to_string();
+    assert!(
+        hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+        "expected 64-char SHA256 hex digest from PowerShell, got: {hash:?} (stderr={})",
+        String::from_utf8_lossy(&pack.stderr)
+    );
+    fs::write(
+        dist.path().join("SHA256SUMS.txt"),
+        format!("{hash}  {archive_name}\n"),
+    )
+    .unwrap();
 
     // 1. Valid checksum: install.ps1 must succeed and installed cw.exe must report exact version.
     let ok_out = Command::new("powershell")

@@ -72,7 +72,11 @@ try {
 
     $ExpectedSha = $null
     foreach ($line in Get-Content -Path $SumsPath) {
-        if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') {
+        if ([string]::IsNullOrWhiteSpace($line)) {
+            continue
+        }
+        $cleanLine = $line.TrimStart([char]0xFEFF)
+        if ($cleanLine -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') {
             if ($Matches[2].Trim() -eq $Archive) {
                 $ExpectedSha = $Matches[1].ToLowerInvariant()
                 break
