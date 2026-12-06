@@ -121,7 +121,7 @@ fn provider_token_rules() -> Vec<SecretRule> {
         SecretRule::new(
             "pem-private-key-tail",
             &["private key-----"],
-            r"(?m)^(?:[A-Za-z0-9+/=]{16,}\r?\n)+-----END [A-Z0-9 ]*PRIVATE KEY-----",
+            r"(?m)^(?:[A-Za-z0-9+/=]{16,}\r?\n)*[A-Za-z0-9+/=]{2,}\r?\n-----END [A-Z0-9 ]*PRIVATE KEY-----",
             0,
             None,
             AllowlistMode::StrictPlaceholderOnly,

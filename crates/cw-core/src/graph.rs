@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::Path;
 
@@ -886,18 +886,25 @@ pub struct BatchFileItem {
     pub now_ms: i64,
 }
 
-struct PreparedBatchEntry {
+#[derive(Debug, Clone, Default)]
+pub struct BatchCaptureReport {
+    pub recorded: Vec<(String, RecordedRevision)>,
+    pub had_errors: bool,
+}
+
+struct PreparedBatchEntry<'a> {
     norm_path: String,
     now_ms: i64,
     prev_blob_hash: Option<String>,
     new_blob_hash: Option<String>,
     lines_added: i64,
     lines_removed: i64,
-    event_kind: &'static str,
+    event_kind: &'a str,
 }
 
-/// Captures a batch of file changes using cached `.cwignore`, one batched `git cat-file --batch --filters`
-/// call for any files lacking prior recorded history, and ONE `BEGIN IMMEDIATE` SQLite transaction.
+/// Captures a batch of file changes using cached `.cwignore`, one batched `git ls-tree` +
+/// `git cat-file --batch` call for files lacking prior history, and ONE `BEGIN IMMEDIATE` SQLite
+/// transaction. Preserves `now_ms` ordering across the batch and handles per-file I/O errors cleanly.
 #[allow(clippy::too_many_arguments)]
 pub fn capture_file_revisions_batch(
     conn: &mut Connection,
@@ -908,13 +915,40 @@ pub fn capture_file_revisions_batch(
     items: &[BatchFileItem],
     cwignore: &[String],
 ) -> io::Result<Vec<(String, RecordedRevision)>> {
+    Ok(capture_file_revisions_batch_with_kind(
+        conn,
+        cas,
+        workspace_id,
+        workspace_root,
+        source,
+        None,
+        items,
+        cwignore,
+    )?
+    .recorded)
+}
+
+/// Same as `capture_file_revisions_batch`, with optional `event_kind_override` and partial-error
+/// reporting so callers can schedule a targeted rescan on transient per-file failures.
+#[allow(clippy::too_many_arguments)]
+pub fn capture_file_revisions_batch_with_kind(
+    conn: &mut Connection,
+    cas: &CasStore,
+    workspace_id: i64,
+    workspace_root: &Path,
+    source: &str,
+    event_kind_override: Option<&str>,
+    items: &[BatchFileItem],
+    cwignore: &[String],
+) -> io::Result<BatchCaptureReport> {
     if items.is_empty() {
-        return Ok(Vec::new());
+        return Ok(BatchCaptureReport::default());
     }
 
-    // Keep latest timestamp per unique normalized path while preserving order.
-    let mut dedup_map: BTreeMap<String, i64> = BTreeMap::new();
-    for item in items {
+    // Keep latest timestamp per unique normalized path and sort by (now_ms, original_index)
+    // so seq preserves event arrival chronology rather than alphabetical path order.
+    let mut dedup_map: HashMap<String, (i64, usize)> = HashMap::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
         let Some(norm_path) = resolve_safe_workspace_rel_path(workspace_root, &item.rel_path) else {
             continue;
         };
@@ -928,30 +962,54 @@ pub fn capture_file_revisions_batch(
         if disk_path.is_dir() {
             continue;
         }
-        dedup_map.insert(norm_path, item.now_ms);
+        dedup_map
+            .entry(norm_path)
+            .and_modify(|e| {
+                if item.now_ms >= e.0 {
+                    *e = (item.now_ms, idx);
+                }
+            })
+            .or_insert((item.now_ms, idx));
     }
 
     if dedup_map.is_empty() {
-        return Ok(Vec::new());
+        return Ok(BatchCaptureReport::default());
     }
 
+    let mut ordered: Vec<(String, i64, usize)> = dedup_map
+        .into_iter()
+        .map(|(p, (ts, idx))| (p, ts, idx))
+        .collect();
+    ordered.sort_by_key(|(_, ts, idx)| (*ts, *idx));
+
     // Stage 1: Read disk contents & store new blobs in CAS outside any DB write lock.
+    // Per-file I/O errors skip only that file and set `had_errors = true` instead of failing the batch.
     struct StagedBatchFile {
         norm_path: String,
         now_ms: i64,
         new_bytes: Option<Vec<u8>>,
         new_blob_hash: Option<String>,
     }
-    let mut staged: Vec<StagedBatchFile> = Vec::with_capacity(dedup_map.len());
-    for (norm_path, now_ms) in dedup_map {
+    let mut staged: Vec<StagedBatchFile> = Vec::with_capacity(ordered.len());
+    let mut had_errors = false;
+    for (norm_path, now_ms, _) in ordered {
         let disk_path = workspace_root.join(&norm_path);
         let new_bytes = match crate::cas::read_file_with_retry(&disk_path) {
             Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(_) => continue,
+            Err(_) => {
+                had_errors = true;
+                continue;
+            }
         };
         let new_blob_hash = match &new_bytes {
-            Some(bytes) => cas.put_bytes(&norm_path, bytes)?,
+            Some(bytes) => match cas.put_bytes(&norm_path, bytes) {
+                Ok(h) => h,
+                Err(_) => {
+                    had_errors = true;
+                    continue;
+                }
+            },
             None => None,
         };
         staged.push(StagedBatchFile {
@@ -963,7 +1021,10 @@ pub fn capture_file_revisions_batch(
     }
 
     if staged.is_empty() {
-        return Ok(Vec::new());
+        return Ok(BatchCaptureReport {
+            recorded: Vec::new(),
+            had_errors,
+        });
     }
 
     // Stage 2: Query latest recorded hash per path; identify paths needing HEAD baseline.
@@ -994,13 +1055,24 @@ pub fn capture_file_revisions_batch(
     }
 
     if !need_head.is_empty() {
-        if let Ok(head_map) = read_head_baselines_batch(workspace_root, &need_head) {
-            for (norm_path, maybe_bytes) in head_map {
-                let h = match maybe_bytes {
-                    Some(bytes) => cas.put_bytes(&norm_path, &bytes).ok().flatten(),
-                    None => None,
-                };
-                prev_hashes.insert(norm_path, h);
+        match read_head_baselines_batch(workspace_root, &need_head) {
+            Ok(head_map) => {
+                for (norm_path, maybe_bytes) in head_map {
+                    let h = match maybe_bytes {
+                        Some(bytes) => match cas.put_bytes(&norm_path, &bytes) {
+                            Ok(opt) => opt,
+                            Err(_) => {
+                                had_errors = true;
+                                None
+                            }
+                        },
+                        None => None,
+                    };
+                    prev_hashes.insert(norm_path, h);
+                }
+            }
+            Err(_) => {
+                had_errors = true;
             }
         }
     }
@@ -1027,13 +1099,14 @@ pub fn capture_file_revisions_batch(
         };
         let (lines_added, lines_removed) =
             count_line_delta(prev_bytes.as_deref(), new_bytes.as_deref());
-        let event_kind = if prev_blob_hash.is_none() && new_blob_hash.is_some() {
+        let default_kind = if prev_blob_hash.is_none() && new_blob_hash.is_some() {
             "create"
         } else if prev_blob_hash.is_some() && new_blob_hash.is_none() {
             "delete"
         } else {
             "edit"
         };
+        let event_kind = event_kind_override.unwrap_or(default_kind);
         ready.push(PreparedBatchEntry {
             norm_path,
             now_ms,
@@ -1046,11 +1119,14 @@ pub fn capture_file_revisions_batch(
     }
 
     if ready.is_empty() {
-        return Ok(Vec::new());
+        return Ok(BatchCaptureReport {
+            recorded: Vec::new(),
+            had_errors,
+        });
     }
 
     // Stage 4: Insert the entire batch atomically inside ONE BEGIN IMMEDIATE transaction.
-    with_immediate_tx(conn, |tx| {
+    let recorded = with_immediate_tx(conn, |tx| {
         let mut recorded = Vec::with_capacity(ready.len());
         for entry in &ready {
             let rev = NewFileRevision {
@@ -1071,19 +1147,22 @@ pub fn capture_file_revisions_batch(
         }
         Ok::<_, rusqlite::Error>(recorded)
     })
-    .map_err(|e| io::Error::other(e.to_string()))
+    .map_err(|e| io::Error::other(e.to_string()))?;
+
+    Ok(BatchCaptureReport {
+        recorded,
+        had_errors,
+    })
 }
 
-/// Reconciles offline working-tree edits, deletions, and reverts against the last recorded
-/// `file_revisions` / `HEAD` baseline, recording changes as `event_kind = "offline_change"`.
-pub fn reconcile_workspace_offline_changes(
-    conn: &mut Connection,
-    cas: &CasStore,
+/// Collects candidate workspace paths needing offline reconciliation from `git status`
+/// and the latest non-deleted `file_revisions` rows, filtered by `.gitignore`.
+pub fn collect_reconcile_candidates(
+    conn: &Connection,
     workspace_id: i64,
     workspace_root: &Path,
-    now_ms: i64,
-) -> io::Result<usize> {
-    let mut candidates = std::collections::BTreeSet::new();
+) -> io::Result<Vec<String>> {
+    let mut candidates = BTreeSet::new();
 
     if let Ok(dirty) = crate::git::git_dirty_files(workspace_root) {
         for entry in dirty {
@@ -1114,34 +1193,52 @@ pub fn reconcile_workspace_offline_changes(
     }
 
     let gitignore = crate::git::read_gitignore_rules(workspace_root);
+    Ok(candidates
+        .into_iter()
+        .filter(|rel_path| {
+            !rel_path.is_empty()
+                && !rel_path.ends_with('/')
+                && !crate::git::is_gitignored(rel_path, &gitignore)
+                && !workspace_root.join(rel_path).is_dir()
+        })
+        .collect())
+}
+
+/// Reconciles offline working-tree edits, deletions, and reverts against the last recorded
+/// `file_revisions` / `HEAD` baseline using batched 64-file transactions (`event_kind = "offline_change"`).
+pub fn reconcile_workspace_offline_changes(
+    conn: &mut Connection,
+    cas: &CasStore,
+    workspace_id: i64,
+    workspace_root: &Path,
+    now_ms: i64,
+) -> io::Result<usize> {
+    let candidates = collect_reconcile_candidates(conn, workspace_id, workspace_root)?;
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+
+    let cwignore = read_cwignore(workspace_root);
     let mut recorded = 0usize;
-    for rel_path in candidates {
-        if rel_path.is_empty()
-            || rel_path.ends_with('/')
-            || crate::git::is_gitignored(&rel_path, &gitignore)
-            || workspace_root.join(&rel_path).is_dir()
-        {
-            continue;
-        }
-        match capture_file_revision_with_kind(
+    for chunk in candidates.chunks(64) {
+        let items: Vec<BatchFileItem> = chunk
+            .iter()
+            .map(|rel| BatchFileItem {
+                rel_path: rel.clone(),
+                now_ms,
+            })
+            .collect();
+        let rep = capture_file_revisions_batch_with_kind(
             conn,
             cas,
             workspace_id,
             workspace_root,
-            None,
             "daemon",
-            None,
-            &rel_path,
-            None,
             Some("offline_change"),
-            now_ms,
-        ) {
-            Ok(Some(_)) => recorded += 1,
-            Ok(None) => {}
-            Err(e) => {
-                eprintln!("cw reconcile: skipping `{rel_path}`: {e}");
-            }
-        }
+            &items,
+            &cwignore,
+        )?;
+        recorded += rep.recorded.len();
     }
     Ok(recorded)
 }

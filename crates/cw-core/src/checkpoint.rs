@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
@@ -127,7 +127,37 @@ pub fn create_checkpoint(
         }
 
         let disk_path = workspace_root.join(&norm);
-        if disk_path.is_dir() {
+        let meta = match fs::metadata(&disk_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                entries_map.insert(
+                    norm.clone(),
+                    CheckpointEntry {
+                        rel_path: norm,
+                        blob_hash: None,
+                        kind: "deleted".to_string(),
+                    },
+                );
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        if meta.is_dir() {
+            continue;
+        }
+        // Check entry/byte caps BEFORE reading large files into RAM.
+        let est_next_bytes = captured_bytes.saturating_add(meta.len());
+        if captured_entries >= MAX_CHECKPOINT_ENTRIES || est_next_bytes > MAX_CHECKPOINT_TOTAL_BYTES {
+            cap_exceeded = true;
+            skipped_files += 1;
+            entries_map.insert(
+                norm.clone(),
+                CheckpointEntry {
+                    rel_path: norm,
+                    blob_hash: None,
+                    kind: "skipped".to_string(),
+                },
+            );
             continue;
         }
 
@@ -295,6 +325,17 @@ pub fn inspect_checkpoint_protected_hashes(
     conn: &Connection,
     cas: &CasStore,
 ) -> io::Result<ProtectedCheckpoints> {
+    let mut cache = HashMap::new();
+    inspect_checkpoint_protected_hashes_cached(conn, cas, &mut cache)
+}
+
+/// Same as `inspect_checkpoint_protected_hashes`, reusing parsed blob lists keyed by immutable
+/// `manifest_hash` across GC transactions so large manifests are parsed at most once per GC run.
+pub fn inspect_checkpoint_protected_hashes_cached(
+    conn: &Connection,
+    cas: &CasStore,
+    manifest_cache: &mut HashMap<String, Option<Vec<String>>>,
+) -> io::Result<ProtectedCheckpoints> {
     let mut out = ProtectedCheckpoints::default();
     let mut stmt = conn
         .prepare("SELECT id, manifest_hash FROM checkpoints")
@@ -306,17 +347,33 @@ pub fn inspect_checkpoint_protected_hashes(
     for row_res in rows {
         let (cp_id, mhash) = row_res.map_err(|e| io::Error::other(e.to_string()))?;
         out.hashes.insert(mhash.clone());
-        let Some(bytes) = cas.get_bytes(&mhash)? else {
-            out.corrupt_ids.push(cp_id);
-            continue;
+        let cached = if let Some(entry) = manifest_cache.get(&mhash) {
+            entry.clone()
+        } else {
+            let parsed = match cas.get_bytes(&mhash)? {
+                Some(bytes) => match serde_json::from_slice::<CheckpointManifest>(&bytes) {
+                    Ok(manifest) => Some(
+                        manifest
+                            .entries
+                            .into_iter()
+                            .filter_map(|e| e.blob_hash)
+                            .collect::<Vec<_>>(),
+                    ),
+                    Err(_) => None,
+                },
+                None => None,
+            };
+            manifest_cache.insert(mhash.clone(), parsed.clone());
+            parsed
         };
-        let Ok(manifest) = serde_json::from_slice::<CheckpointManifest>(&bytes) else {
-            out.corrupt_ids.push(cp_id);
-            continue;
-        };
-        for entry in manifest.entries {
-            if let Some(bh) = entry.blob_hash {
-                out.hashes.insert(bh);
+        match cached {
+            Some(blob_hashes) => {
+                for bh in blob_hashes {
+                    out.hashes.insert(bh);
+                }
+            }
+            None => {
+                out.corrupt_ids.push(cp_id);
             }
         }
     }

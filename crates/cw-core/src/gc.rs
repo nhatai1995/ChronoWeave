@@ -4,7 +4,7 @@ use std::time::SystemTime;
 use rusqlite::{params, Connection, Transaction};
 
 use crate::cas::CasStore;
-use crate::checkpoint::inspect_checkpoint_protected_hashes;
+use crate::checkpoint::inspect_checkpoint_protected_hashes_cached;
 use crate::config::CwConfig;
 use crate::db::{
     checkpoint_truncate_with_retry, cleanup_orphaned_links, collect_unreferenced_hashes,
@@ -48,21 +48,29 @@ pub fn run_gc_with_grace(
     orphan_grace_secs: u64,
 ) -> Result<GcReport, ForgetError> {
     let mut report = GcReport::default();
+    let mut manifest_cache: HashMap<String, Option<Vec<String>>> = HashMap::new();
 
     let cutoff_ms = now_ms.saturating_sub(i64::from(cfg.retention_days).saturating_mul(MS_PER_DAY));
-    let expired_checkpoints = run_retention_sweep(conn, cas, cutoff_ms, &mut report)?;
+    let expired_checkpoints =
+        run_retention_sweep(conn, cas, cutoff_ms, &mut manifest_cache, &mut report)?;
 
     if report.corrupt_checkpoints == 0 {
         let ws_quota_bytes = cfg.cas_workspace_quota_mb.saturating_mul(1024 * 1024);
-        run_workspace_quota_sweep(conn, cas, ws_quota_bytes, &mut report)?;
+        run_workspace_quota_sweep(conn, cas, ws_quota_bytes, &mut manifest_cache, &mut report)?;
 
         if report.corrupt_checkpoints == 0 {
             let global_quota_bytes = cfg.cas_global_quota_mb.saturating_mul(1024 * 1024);
-            run_global_quota_sweep(conn, cas, global_quota_bytes, &mut report)?;
+            run_global_quota_sweep(
+                conn,
+                cas,
+                global_quota_bytes,
+                &mut manifest_cache,
+                &mut report,
+            )?;
         }
 
         if report.corrupt_checkpoints == 0 {
-            sweep_orphan_blobs(conn, cas, orphan_grace_secs, &mut report)?;
+            sweep_orphan_blobs(conn, cas, orphan_grace_secs, &mut manifest_cache, &mut report)?;
         }
     }
 
@@ -85,6 +93,7 @@ fn run_retention_sweep(
     conn: &mut Connection,
     cas: &CasStore,
     cutoff_ms: i64,
+    manifest_cache: &mut HashMap<String, Option<Vec<String>>>,
     report: &mut GcReport,
 ) -> Result<usize, ForgetError> {
     let (exp_revs, exp_cmds, exp_cps, deleted_blobs, freed, corrupt_cps) =
@@ -186,7 +195,7 @@ fn run_retention_sweep(
             cleanup_orphaned_links(tx, ws_id)?;
         }
 
-        let cp_state = inspect_checkpoint_protected_hashes(tx, cas)?;
+        let cp_state = inspect_checkpoint_protected_hashes_cached(tx, cas, manifest_cache)?;
         if !cp_state.corrupt_ids.is_empty() {
             // Keep expired DB/checkpoint cleanup, but fail-closed on physical CAS deletion
             // while any remaining live checkpoint has a missing/corrupt manifest.
@@ -218,6 +227,7 @@ fn run_workspace_quota_sweep(
     conn: &mut Connection,
     cas: &CasStore,
     ws_quota_bytes: u64,
+    manifest_cache: &mut HashMap<String, Option<Vec<String>>>,
     report: &mut GcReport,
 ) -> Result<(), ForgetError> {
     let ws_ids: Vec<i64> = {
@@ -229,7 +239,7 @@ fn run_workspace_quota_sweep(
         rows
     };
 
-    let cp_state = inspect_checkpoint_protected_hashes(conn, cas)?;
+    let cp_state = inspect_checkpoint_protected_hashes_cached(conn, cas, manifest_cache)?;
     if !cp_state.corrupt_ids.is_empty() {
         report.corrupt_checkpoints = report.corrupt_checkpoints.max(cp_state.corrupt_ids.len());
         return Ok(());
@@ -243,8 +253,14 @@ fn run_workspace_quota_sweep(
                 break;
             }
             let target_free = ws_evictable.saturating_sub(ws_quota_bytes);
-            let (evicted, deleted, freed, corrupt) =
-                evict_oldest_revisions_batch(conn, cas, Some(ws_id), QUOTA_BATCH_LIMIT, target_free)?;
+            let (evicted, deleted, freed, corrupt) = evict_oldest_revisions_batch(
+                conn,
+                cas,
+                Some(ws_id),
+                QUOTA_BATCH_LIMIT,
+                target_free,
+                manifest_cache,
+            )?;
             if corrupt > 0 {
                 report.corrupt_checkpoints = report.corrupt_checkpoints.max(corrupt);
                 return Ok(());
@@ -258,7 +274,7 @@ fn run_workspace_quota_sweep(
             if freed > 0 {
                 ws_evictable = ws_evictable.saturating_sub(freed);
             } else {
-                let latest_cp = inspect_checkpoint_protected_hashes(conn, cas)?;
+                let latest_cp = inspect_checkpoint_protected_hashes_cached(conn, cas, manifest_cache)?;
                 if !latest_cp.corrupt_ids.is_empty() {
                     report.corrupt_checkpoints =
                         report.corrupt_checkpoints.max(latest_cp.corrupt_ids.len());
@@ -276,6 +292,7 @@ fn run_global_quota_sweep(
     conn: &mut Connection,
     cas: &CasStore,
     global_quota_bytes: u64,
+    manifest_cache: &mut HashMap<String, Option<Vec<String>>>,
     report: &mut GcReport,
 ) -> Result<(), ForgetError> {
     loop {
@@ -283,7 +300,7 @@ fn run_global_quota_sweep(
         if total_now <= global_quota_bytes {
             break;
         }
-        let cp_state = inspect_checkpoint_protected_hashes(conn, cas)?;
+        let cp_state = inspect_checkpoint_protected_hashes_cached(conn, cas, manifest_cache)?;
         if !cp_state.corrupt_ids.is_empty() {
             report.corrupt_checkpoints = report.corrupt_checkpoints.max(cp_state.corrupt_ids.len());
             break;
@@ -293,8 +310,14 @@ fn run_global_quota_sweep(
             break;
         }
         let target_free = total_now.saturating_sub(global_quota_bytes);
-        let (evicted, deleted, freed, corrupt) =
-            evict_oldest_revisions_batch(conn, cas, None, QUOTA_BATCH_LIMIT, target_free)?;
+        let (evicted, deleted, freed, corrupt) = evict_oldest_revisions_batch(
+            conn,
+            cas,
+            None,
+            QUOTA_BATCH_LIMIT,
+            target_free,
+            manifest_cache,
+        )?;
         if corrupt > 0 {
             report.corrupt_checkpoints = report.corrupt_checkpoints.max(corrupt);
             break;
@@ -315,11 +338,12 @@ fn evict_oldest_revisions_batch(
     workspace_id: Option<i64>,
     limit: i64,
     target_free_bytes: u64,
+    manifest_cache: &mut HashMap<String, Option<Vec<String>>>,
 ) -> Result<(usize, usize, u64, usize), ForgetError> {
     with_immediate_tx(conn, |tx| {
         // N4: Recompute protected hashes inside the same BEGIN IMMEDIATE tx so concurrent checkpoints
-        // cannot lose protection mid-GC.
-        let cp_state = inspect_checkpoint_protected_hashes(tx, cas)?;
+        // cannot lose protection mid-GC, reusing parsed manifests from `manifest_cache`.
+        let cp_state = inspect_checkpoint_protected_hashes_cached(tx, cas, manifest_cache)?;
         if !cp_state.corrupt_ids.is_empty() {
             return Ok((0, 0, 0, cp_state.corrupt_ids.len()));
         }
@@ -401,10 +425,11 @@ fn sweep_orphan_blobs(
     conn: &mut Connection,
     cas: &CasStore,
     orphan_grace_secs: u64,
+    manifest_cache: &mut HashMap<String, Option<Vec<String>>>,
     report: &mut GcReport,
 ) -> Result<(), ForgetError> {
     let (deleted, freed, corrupt) = with_immediate_tx(conn, |tx| {
-        let cp_state = inspect_checkpoint_protected_hashes(tx, cas)?;
+        let cp_state = inspect_checkpoint_protected_hashes_cached(tx, cas, manifest_cache)?;
         if !cp_state.corrupt_ids.is_empty() {
             return Ok::<_, ForgetError>((0, 0, cp_state.corrupt_ids.len()));
         }

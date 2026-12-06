@@ -463,6 +463,21 @@ fn matches_gitignore_pattern(subject: &str, raw_pat: &str, is_dir: bool) -> bool
         pat = pat.to_lowercase();
     }
 
+    // R4: `dir/**` must not exclude `dir` itself when matching an ancestor prefix (`is_dir == true`),
+    // so `!dir/keep.txt` can still re-include children while `dir/**` catches descendants.
+    if is_dir {
+        if let Some(base_prefix) = pat.strip_suffix("/**") {
+            let matches_prefix_itself = if anchored || base_prefix.contains('/') {
+                glob_match_path(base_prefix, subject)
+            } else {
+                glob_match_segment(base_prefix, subject.rsplit('/').next().unwrap_or(subject))
+            };
+            if matches_prefix_itself {
+                return false;
+            }
+        }
+    }
+
     if anchored || pat.contains('/') {
         glob_match_path(&pat, subject)
     } else {
@@ -654,8 +669,9 @@ pub fn read_head_baseline_filtered(
     }
 }
 
-/// Reads `HEAD` blobs (with working-tree filters applied) for a batch of relative paths using a single
-/// `git cat-file --batch --filters` invocation, falling back per-path for special filenames or errors.
+/// Reads `HEAD` blobs (with `core.autocrlf` or `.gitattributes` filters applied) for a batch of
+/// relative paths using ONE `git ls-tree -r -z HEAD` + ONE `git cat-file --batch` by OID,
+/// preserving exact paths with spaces, mixed case, and Unicode on Windows.
 pub fn read_head_baselines_batch(
     repo_root: &Path,
     rel_paths: &[String],
@@ -665,40 +681,101 @@ pub fn read_head_baselines_batch(
         return Ok(results);
     }
 
-    let mut batch_paths = Vec::with_capacity(rel_paths.len());
-    for rel in rel_paths {
-        let git_rel = rel.replace('\\', "/");
-        if git_rel.contains('\n') || git_rel.contains('\r') || git_rel.is_empty() {
+    let ls_out = Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["ls-tree", "-r", "-z", "HEAD"])
+        .stderr(Stdio::null())
+        .output();
+
+    let Ok(ls_out) = ls_out else {
+        for rel in rel_paths {
             results.insert(
                 rel.clone(),
-                read_head_baseline_filtered(repo_root, &git_rel).unwrap_or(None),
+                read_head_baseline_filtered(repo_root, rel).unwrap_or(None),
             );
-        } else if !results.contains_key(rel) {
+        }
+        return Ok(results);
+    };
+
+    if !ls_out.status.success() {
+        // Unborn HEAD or non-git tree -> all requested paths have no HEAD baseline.
+        for rel in rel_paths {
             results.insert(rel.clone(), None);
-            batch_paths.push(rel.clone());
+        }
+        return Ok(results);
+    }
+
+    let mut head_index: HashMap<String, (String, String)> = HashMap::new();
+    for raw_rec in ls_out.stdout.split(|&b| b == 0) {
+        if raw_rec.is_empty() {
+            continue;
+        }
+        let rec = String::from_utf8_lossy(raw_rec);
+        let Some((meta, git_path)) = rec.split_once('\t') else {
+            continue;
+        };
+        let mut meta_parts = meta.split_whitespace();
+        let (_mode, kind, oid) = (meta_parts.next(), meta_parts.next(), meta_parts.next());
+        if kind == Some("blob") {
+            if let Some(oid_str) = oid {
+                let norm = normalize_rel_path(git_path);
+                head_index.insert(norm, (oid_str.to_string(), git_path.to_string()));
+            }
         }
     }
 
-    if batch_paths.is_empty() {
+    let mut matched: Vec<(String, String, String)> = Vec::new();
+    for rel in rel_paths {
+        let key = normalize_rel_path(rel);
+        if let Some((oid, orig_git_path)) = head_index.get(&key) {
+            matched.push((rel.clone(), oid.clone(), orig_git_path.clone()));
+        } else {
+            results.insert(rel.clone(), None);
+        }
+    }
+
+    if matched.is_empty() {
         return Ok(results);
+    }
+
+    if has_custom_gitattributes(repo_root) {
+        for (rel, _, orig_git_path) in matched {
+            results.insert(
+                rel,
+                read_head_baseline_filtered(repo_root, &orig_git_path).unwrap_or(None),
+            );
+        }
+        return Ok(results);
+    }
+
+    let lf_to_crlf = read_core_autocrlf_enabled(repo_root);
+    let mut unique_oids: Vec<String> = Vec::with_capacity(matched.len());
+    let mut oid_blobs: HashMap<String, Option<Vec<u8>>> = HashMap::new();
+    for (_, oid, _) in &matched {
+        if !oid_blobs.contains_key(oid) {
+            oid_blobs.insert(oid.clone(), None);
+            unique_oids.push(oid.clone());
+        }
     }
 
     let mut child = match Command::new("git")
         .arg("--no-optional-locks")
         .arg("-C")
         .arg(repo_root)
-        .args(["cat-file", "--batch", "--filters"])
+        .args(["cat-file", "--batch"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
     {
         Ok(c) => c,
         Err(_) => {
-            for rel in batch_paths {
+            for (rel, _, orig_git_path) in matched {
                 results.insert(
-                    rel.clone(),
-                    read_head_baseline_filtered(repo_root, &rel).unwrap_or(None),
+                    rel,
+                    read_head_baseline_filtered(repo_root, &orig_git_path).unwrap_or(None),
                 );
             }
             return Ok(results);
@@ -707,12 +784,9 @@ pub fn read_head_baselines_batch(
 
     let mut stdin = child.stdin.take();
     let stdout = child.stdout.take();
-    let specs: Vec<String> = batch_paths
-        .iter()
-        .map(|rel| format!("HEAD:{}\n", rel.replace('\\', "/")))
-        .collect();
+    let specs: Vec<String> = unique_oids.iter().map(|oid| format!("{oid}\n")).collect();
 
-    let parse_ok = std::thread::scope(|s| -> bool {
+    std::thread::scope(|s| {
         let writer = s.spawn(move || {
             if let Some(mut sin) = stdin.take() {
                 for spec in &specs {
@@ -724,11 +798,10 @@ pub fn read_head_baselines_batch(
             }
         });
 
-        let mut parsed_count = 0usize;
         if let Some(sout) = stdout {
             let mut reader = BufReader::new(sout);
             let mut header = String::new();
-            for rel in &batch_paths {
+            for oid in &unique_oids {
                 header.clear();
                 let Ok(n) = reader.read_line(&mut header) else {
                     break;
@@ -738,13 +811,12 @@ pub fn read_head_baselines_batch(
                 }
                 let trimmed = header.trim_end_matches(['\r', '\n']);
                 if trimmed.ends_with(" missing") || trimmed.ends_with(" ambiguous") {
-                    results.insert(rel.clone(), None);
-                    parsed_count += 1;
                     continue;
                 }
                 let mut parts = trimmed.split_whitespace();
-                let (_oid, kind, size_str) = (parts.next(), parts.next(), parts.next());
-                let (Some(kind), Some(Ok(size))) = (kind, size_str.map(str::parse::<usize>)) else {
+                let (_resp_oid, kind, size_str) = (parts.next(), parts.next(), parts.next());
+                let (Some(kind), Some(Ok(size))) = (kind, size_str.map(str::parse::<usize>))
+                else {
                     break;
                 };
                 let mut payload = vec![0u8; size];
@@ -754,30 +826,80 @@ pub fn read_head_baselines_batch(
                 let mut lf = [0u8; 1];
                 let _ = reader.read_exact(&mut lf);
                 if kind == "blob" {
-                    results.insert(rel.clone(), Some(payload));
-                } else {
-                    results.insert(rel.clone(), None);
+                    if lf_to_crlf {
+                        payload = maybe_lf_to_crlf(payload);
+                    }
+                    oid_blobs.insert(oid.clone(), Some(payload));
                 }
-                parsed_count += 1;
             }
         }
         let _ = writer.join();
-        parsed_count == batch_paths.len()
     });
 
-    let status_ok = child.wait().map(|st| st.success()).unwrap_or(false);
-    if !parse_ok || !status_ok {
-        for rel in batch_paths {
-            if results.get(&rel).is_none_or(Option::is_none) {
-                results.insert(
-                    rel.clone(),
-                    read_head_baseline_filtered(repo_root, &rel).unwrap_or(None),
-                );
-            }
+    let _ = child.wait();
+
+    for (rel, oid, orig_git_path) in matched {
+        if let Some(Some(bytes)) = oid_blobs.get(&oid) {
+            results.insert(rel, Some(bytes.clone()));
+        } else {
+            results.insert(
+                rel,
+                read_head_baseline_filtered(repo_root, &orig_git_path).unwrap_or(None),
+            );
         }
     }
 
     Ok(results)
+}
+
+fn has_custom_gitattributes(repo_root: &Path) -> bool {
+    if repo_root.join(".gitattributes").is_file() {
+        return true;
+    }
+    if let Some(git_dir) = resolve_git_dir(repo_root) {
+        if let Ok(raw) = fs::read_to_string(git_dir.join("info").join("attributes")) {
+            return raw
+                .lines()
+                .map(str::trim)
+                .any(|l| !l.is_empty() && !l.starts_with('#'));
+        }
+    }
+    false
+}
+
+fn read_core_autocrlf_enabled(repo_root: &Path) -> bool {
+    Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["config", "--get", "core.autocrlf"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .eq_ignore_ascii_case("true")
+        })
+}
+
+fn maybe_lf_to_crlf(raw: Vec<u8>) -> Vec<u8> {
+    if raw.contains(&0)
+        || !raw.contains(&b'\n')
+        || raw.windows(2).any(|w| w == b"\r\n")
+    {
+        return raw;
+    }
+    let lf_count = raw.iter().filter(|&&b| b == b'\n').count();
+    let mut out = Vec::with_capacity(raw.len() + lf_count);
+    for &b in &raw {
+        if b == b'\n' {
+            out.push(b'\r');
+        }
+        out.push(b);
+    }
+    out
 }
 
 /// Strips ANSI CSI and OSC escape sequences from terminal output.

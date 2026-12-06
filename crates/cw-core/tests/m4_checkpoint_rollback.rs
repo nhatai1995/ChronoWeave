@@ -12,6 +12,7 @@ use cw_core::db::{init_db, open_db, register_workspace};
 use cw_core::gc::run_gc_with_grace;
 use cw_core::git::{
     is_gitignored, normalize_path, read_gitignore_rules, read_head_baseline_filtered,
+    read_head_baselines_batch,
 };
 use cw_core::graph::{
     capture_file_revision, capture_file_revisions_batch, reconcile_workspace_offline_changes,
@@ -653,4 +654,74 @@ fn n5_batch_capture_and_s3_pem_tail_and_rollback_safety_refusal() {
     )
     .unwrap();
     assert!(forced.restored_files.contains(&"asset.dat".to_string()));
+}
+
+#[test]
+fn r2_batch_head_baselines_spaces_mixed_case_unicode_and_autocrlf() {
+    let repo = TempDir::new().unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.email", "dev@example.com"],
+        &["config", "user.name", "Dev"],
+        &["config", "core.autocrlf", "true"],
+    ] {
+        let out = Command::new("git").arg("-C").arg(repo.path()).args(args).output().unwrap();
+        assert!(out.status.success());
+    }
+
+    fs::write(repo.path().join("a"), "file-a-only\nsecond line\n").unwrap();
+    fs::write(repo.path().join("a b"), "file-a-b-with-space\nsecond line\n").unwrap();
+    fs::write(repo.path().join("My Notes.md"), "# Heading\nline 2\n").unwrap();
+    fs::write(repo.path().join("café.txt"), "bonjour\nline 2\n").unwrap();
+    for args in [&["add", "."][..], &["commit", "-m", "spaces and unicode"]] {
+        let out = Command::new("git").arg("-C").arg(repo.path()).args(args).output().unwrap();
+        assert!(out.status.success());
+    }
+
+    let queries = vec![
+        "a".to_string(),
+        "a b".to_string(),
+        "my notes.md".to_string(),
+        "café.txt".to_string(),
+        "untracked with space.txt".to_string(),
+    ];
+    let batch = read_head_baselines_batch(repo.path(), &queries).unwrap();
+
+    for q in &queries {
+        let lookup = match q.as_str() {
+            "my notes.md" => "My Notes.md",
+            other => other,
+        };
+        let expected = read_head_baseline_filtered(repo.path(), lookup).unwrap();
+        assert_eq!(
+            batch.get(q).cloned().unwrap_or(None),
+            expected,
+            "batch baseline mismatch for `{q}`"
+        );
+    }
+    assert_ne!(
+        batch.get("a").unwrap().as_ref().unwrap(),
+        batch.get("a b").unwrap().as_ref().unwrap(),
+        "file `a` and `a b` must never cross-contaminate baselines"
+    );
+    assert_eq!(batch.get("untracked with space.txt").unwrap(), &None);
+}
+
+#[test]
+fn r4_r5_gitignore_dir_globstar_negation_and_short_pem_tail() {
+    let rules = vec!["foo/**".to_string(), "!foo/keep.txt".to_string()];
+    assert!(
+        !is_gitignored("foo/keep.txt", &rules),
+        "R4: `!foo/keep.txt` under `foo/**` must NOT be ignored"
+    );
+    assert!(is_gitignored("foo/drop.txt", &rules));
+
+    for short_tail in [
+        "abc=\n-----END RSA PRIVATE KEY-----",
+        "QRSTUVWX==\n-----END PRIVATE KEY-----",
+    ] {
+        let res = SecretRedactor::global().redact(short_tail);
+        assert!(res.redactions >= 1, "R5 failed to redact short PEM tail: {short_tail}");
+        assert!(!res.text.contains("PRIVATE KEY-----"));
+    }
 }
