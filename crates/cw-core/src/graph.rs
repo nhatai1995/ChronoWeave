@@ -306,8 +306,8 @@ pub fn record_command_run_with_status(
     let command_fingerprint = normalize_command_fingerprint(&command_redacted);
 
     let stripped = strip_ansi(run.raw_output);
-    let excerpt_raw = head_tail_excerpt(&stripped, 16_384, 16_384);
-    let output_excerpt = redactor.redact(&excerpt_raw).text;
+    let redacted_full = redactor.redact(&stripped).text;
+    let output_excerpt = head_tail_excerpt(&redacted_full, 16_384, 16_384);
 
     let errors = extract_errors(&command_redacted, &output_excerpt);
     let extracted_errors = format_extracted_errors(&errors, 2000).map(|s| redactor.redact(&s).text);
@@ -921,10 +921,14 @@ pub fn reconcile_workspace_offline_changes(
     let gitignore = crate::git::read_gitignore_rules(workspace_root);
     let mut recorded = 0usize;
     for rel_path in candidates {
-        if rel_path.is_empty() || crate::git::is_gitignored(&rel_path, &gitignore) {
+        if rel_path.is_empty()
+            || rel_path.ends_with('/')
+            || crate::git::is_gitignored(&rel_path, &gitignore)
+            || workspace_root.join(&rel_path).is_dir()
+        {
             continue;
         }
-        if capture_file_revision_with_kind(
+        match capture_file_revision_with_kind(
             conn,
             cas,
             workspace_id,
@@ -936,10 +940,12 @@ pub fn reconcile_workspace_offline_changes(
             None,
             Some("offline_change"),
             now_ms,
-        )?
-        .is_some()
-        {
-            recorded += 1;
+        ) {
+            Ok(Some(_)) => recorded += 1,
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("cw reconcile: skipping `{rel_path}`: {e}");
+            }
         }
     }
     Ok(recorded)

@@ -12,7 +12,7 @@ use crate::db::{
 };
 
 const MS_PER_DAY: i64 = 86_400_000;
-const QUOTA_BATCH_LIMIT: i64 = 1;
+const QUOTA_BATCH_LIMIT: i64 = 20;
 const DEFAULT_ORPHAN_GRACE_SECS: u64 = 60;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -37,6 +37,7 @@ pub fn run_gc(
 }
 
 /// Runs full GC with an explicit minimum age (`orphan_grace_secs`) for deleting unreferenced CAS blobs.
+/// Fails closed if any live checkpoint manifest cannot be read or parsed.
 pub fn run_gc_with_grace(
     conn: &mut Connection,
     cas: &CasStore,
@@ -46,20 +47,28 @@ pub fn run_gc_with_grace(
 ) -> Result<GcReport, ForgetError> {
     let mut report = GcReport::default();
 
+    // Fail-closed: load & cache protected checkpoint hashes once before deleting anything.
+    let mut protected = collect_checkpoint_protected_hashes(conn, cas)?;
+
     let cutoff_ms = now_ms.saturating_sub(i64::from(cfg.retention_days).saturating_mul(MS_PER_DAY));
-    run_retention_sweep(conn, cas, cutoff_ms, &mut report)?;
+    let expired_checkpoints = run_retention_sweep(conn, cas, cutoff_ms, &protected, &mut report)?;
+    if expired_checkpoints > 0 {
+        // Refresh protected set cleanly after expired checkpoints were removed.
+        protected = collect_checkpoint_protected_hashes(conn, cas)?;
+    }
 
     let ws_quota_bytes = cfg.cas_workspace_quota_mb.saturating_mul(1024 * 1024);
-    run_workspace_quota_sweep(conn, cas, ws_quota_bytes, &mut report)?;
+    run_workspace_quota_sweep(conn, cas, ws_quota_bytes, &protected, &mut report)?;
 
     let global_quota_bytes = cfg.cas_global_quota_mb.saturating_mul(1024 * 1024);
-    run_global_quota_sweep(conn, cas, global_quota_bytes, &mut report)?;
+    run_global_quota_sweep(conn, cas, global_quota_bytes, &protected, &mut report)?;
 
-    sweep_orphan_blobs(conn, cas, orphan_grace_secs, &mut report)?;
+    sweep_orphan_blobs(conn, cas, orphan_grace_secs, &protected, &mut report)?;
 
     let modified_db = report.expired_revisions > 0
         || report.expired_commands > 0
-        || report.quota_evicted_revisions > 0;
+        || report.quota_evicted_revisions > 0
+        || expired_checkpoints > 0;
     if modified_db {
         conn.execute_batch("INSERT INTO memory_fts(memory_fts) VALUES('optimize');")?;
         report.wal_checkpoint_completed = checkpoint_truncate_with_retry(conn)?;
@@ -75,9 +84,10 @@ fn run_retention_sweep(
     conn: &mut Connection,
     cas: &CasStore,
     cutoff_ms: i64,
+    protected_before_cp_expiry: &HashSet<String>,
     report: &mut GcReport,
-) -> Result<(), ForgetError> {
-    let (exp_revs, exp_cmds, deleted_blobs, freed) = with_immediate_tx(conn, |tx| {
+) -> Result<usize, ForgetError> {
+    let (exp_revs, exp_cmds, exp_cps, deleted_blobs, freed) = with_immediate_tx(conn, |tx| {
         let rev_rows = query_revs_by_sql(
             tx,
             "SELECT id, workspace_id, prev_blob_hash, new_blob_hash
@@ -152,7 +162,7 @@ fn run_retention_sweep(
                 params![cutoff_ms],
             )?;
         }
-        tx.execute(
+        let exp_cps = tx.execute(
             "DELETE FROM checkpoints WHERE created_at < ?1",
             params![cutoff_ms],
         )?;
@@ -175,24 +185,29 @@ fn run_retention_sweep(
             cleanup_orphaned_links(tx, ws_id)?;
         }
 
+        let protected = if exp_cps > 0 {
+            collect_checkpoint_protected_hashes(tx, cas)?
+        } else {
+            protected_before_cp_expiry.clone()
+        };
         let mut orphans = collect_unreferenced_hashes(tx, candidates)?;
-        let protected = collect_checkpoint_protected_hashes(tx, cas);
         orphans.retain(|h| !protected.contains(h));
         let (deleted, freed) = purge_orphans_with_size(cas, &orphans)?;
-        Ok::<_, ForgetError>((rev_rows.len(), cmd_rows.len(), deleted, freed))
+        Ok::<_, ForgetError>((rev_rows.len(), cmd_rows.len(), exp_cps, deleted, freed))
     })?;
 
     report.expired_revisions += exp_revs;
     report.expired_commands += exp_cmds;
     report.deleted_blobs += deleted_blobs;
     report.bytes_freed = report.bytes_freed.saturating_add(freed);
-    Ok(())
+    Ok(exp_cps)
 }
 
 fn run_workspace_quota_sweep(
     conn: &mut Connection,
     cas: &CasStore,
     ws_quota_bytes: u64,
+    protected: &HashSet<String>,
     report: &mut GcReport,
 ) -> Result<(), ForgetError> {
     let ws_ids: Vec<i64> = {
@@ -206,22 +221,25 @@ fn run_workspace_quota_sweep(
 
     for ws_id in ws_ids {
         loop {
-            let ws_bytes = workspace_cas_bytes(conn, cas, ws_id)?;
-            if ws_bytes <= ws_quota_bytes {
+            let ws_evictable = workspace_evictable_cas_bytes(conn, cas, Some(ws_id), protected)?;
+            if ws_evictable == 0 || ws_evictable <= ws_quota_bytes {
                 break;
             }
+            let target_free = ws_evictable.saturating_sub(ws_quota_bytes);
             let (evicted, deleted, freed) = evict_oldest_revisions_batch(
                 conn,
                 cas,
                 Some(ws_id),
                 QUOTA_BATCH_LIMIT,
+                target_free,
+                protected,
             )?;
-            if evicted == 0 {
-                break;
-            }
             report.quota_evicted_revisions += evicted;
             report.deleted_blobs += deleted;
             report.bytes_freed = report.bytes_freed.saturating_add(freed);
+            if evicted == 0 {
+                break;
+            }
         }
     }
     Ok(())
@@ -231,20 +249,33 @@ fn run_global_quota_sweep(
     conn: &mut Connection,
     cas: &CasStore,
     global_quota_bytes: u64,
+    protected: &HashSet<String>,
     report: &mut GcReport,
 ) -> Result<(), ForgetError> {
     loop {
-        if cas.total_size_bytes()? <= global_quota_bytes {
+        let total_now = cas.total_size_bytes()?;
+        if total_now <= global_quota_bytes {
             break;
         }
-        let (evicted, deleted, freed) =
-            evict_oldest_revisions_batch(conn, cas, None, QUOTA_BATCH_LIMIT)?;
-        if evicted == 0 {
+        let evictable = workspace_evictable_cas_bytes(conn, cas, None, protected)?;
+        if evictable == 0 {
             break;
         }
+        let target_free = total_now.saturating_sub(global_quota_bytes);
+        let (evicted, deleted, freed) = evict_oldest_revisions_batch(
+            conn,
+            cas,
+            None,
+            QUOTA_BATCH_LIMIT,
+            target_free,
+            protected,
+        )?;
         report.quota_evicted_revisions += evicted;
         report.deleted_blobs += deleted;
         report.bytes_freed = report.bytes_freed.saturating_add(freed);
+        if evicted == 0 {
+            break;
+        }
     }
     Ok(())
 }
@@ -254,6 +285,8 @@ fn evict_oldest_revisions_batch(
     cas: &CasStore,
     workspace_id: Option<i64>,
     limit: i64,
+    target_free_bytes: u64,
+    protected: &HashSet<String>,
 ) -> Result<(usize, usize, u64), ForgetError> {
     with_immediate_tx(conn, |tx| {
         let batch = match workspace_id {
@@ -276,9 +309,27 @@ fn evict_oldest_revisions_batch(
             return Ok((0, 0, 0));
         }
 
+        let mut selected = Vec::with_capacity(batch.len());
+        let mut seen_hashes = HashSet::new();
+        let mut estimated_freed = 0u64;
+        for row in batch {
+            let (_, _, ref prev_h, ref new_h) = row;
+            for h in [prev_h.as_deref(), new_h.as_deref()].into_iter().flatten() {
+                if !protected.contains(h) && seen_hashes.insert(h.to_string()) {
+                    if let Ok(Some(sz)) = cas.blob_size_bytes(h) {
+                        estimated_freed = estimated_freed.saturating_add(sz);
+                    }
+                }
+            }
+            selected.push(row);
+            if estimated_freed >= target_free_bytes {
+                break;
+            }
+        }
+
         let mut rev_by_ws: HashMap<i64, Vec<i64>> = HashMap::new();
         let mut candidates = HashSet::new();
-        for (id, ws_id, prev_h, new_h) in &batch {
+        for (id, ws_id, prev_h, new_h) in &selected {
             rev_by_ws.entry(*ws_id).or_default().push(*id);
             if let Some(h) = prev_h {
                 candidates.insert(h.clone());
@@ -292,7 +343,7 @@ fn evict_oldest_revisions_batch(
             let mut clear_stmt =
                 tx.prepare("UPDATE file_revisions SET reverted_by_rev_id = NULL WHERE reverted_by_rev_id = ?1")?;
             let mut del_stmt = tx.prepare("DELETE FROM file_revisions WHERE id = ?1")?;
-            for (id, _, _, _) in &batch {
+            for (id, _, _, _) in &selected {
                 clear_stmt.execute(params![id])?;
                 del_stmt.execute(params![id])?;
             }
@@ -304,10 +355,9 @@ fn evict_oldest_revisions_batch(
         }
 
         let mut orphans = collect_unreferenced_hashes(tx, candidates)?;
-        let protected = collect_checkpoint_protected_hashes(tx, cas);
         orphans.retain(|h| !protected.contains(h));
         let (deleted, freed) = purge_orphans_with_size(cas, &orphans)?;
-        Ok::<_, ForgetError>((batch.len(), deleted, freed))
+        Ok::<_, ForgetError>((selected.len(), deleted, freed))
     })
 }
 
@@ -315,10 +365,11 @@ fn sweep_orphan_blobs(
     conn: &mut Connection,
     cas: &CasStore,
     orphan_grace_secs: u64,
+    protected: &HashSet<String>,
     report: &mut GcReport,
 ) -> Result<(), ForgetError> {
     let (deleted, freed) = with_immediate_tx(conn, |tx| {
-        let mut live = HashSet::new();
+        let mut live = protected.clone();
         {
             let mut stmt = tx.prepare(
                 "SELECT prev_blob_hash FROM file_revisions WHERE prev_blob_hash IS NOT NULL
@@ -332,7 +383,6 @@ fn sweep_orphan_blobs(
                 live.insert(h?);
             }
         }
-        live.extend(collect_checkpoint_protected_hashes(tx, cas));
 
         let now = SystemTime::now();
         let mut orphans = Vec::new();
@@ -367,22 +417,44 @@ fn sweep_orphan_blobs(
     Ok(())
 }
 
-fn workspace_cas_bytes(
+fn workspace_evictable_cas_bytes(
     conn: &Connection,
     cas: &CasStore,
-    workspace_id: i64,
+    workspace_id: Option<i64>,
+    protected: &HashSet<String>,
 ) -> Result<u64, ForgetError> {
-    let mut stmt = conn.prepare(
-        "SELECT prev_blob_hash FROM file_revisions WHERE workspace_id = ?1 AND prev_blob_hash IS NOT NULL
-         UNION
-         SELECT new_blob_hash FROM file_revisions WHERE workspace_id = ?1 AND new_blob_hash IS NOT NULL",
-    )?;
-    let rows = stmt.query_map(params![workspace_id], |r| r.get::<_, String>(0))?;
     let mut total = 0u64;
-    for row in rows {
-        let hash = row?;
-        if let Some(sz) = cas.blob_size_bytes(&hash)? {
-            total = total.saturating_add(sz);
+    if let Some(ws_id) = workspace_id {
+        let mut stmt = conn.prepare(
+            "SELECT prev_blob_hash FROM file_revisions WHERE workspace_id = ?1 AND prev_blob_hash IS NOT NULL
+             UNION
+             SELECT new_blob_hash FROM file_revisions WHERE workspace_id = ?1 AND new_blob_hash IS NOT NULL",
+        )?;
+        let rows = stmt.query_map(params![ws_id], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            let hash = row?;
+            if protected.contains(&hash) {
+                continue;
+            }
+            if let Some(sz) = cas.blob_size_bytes(&hash)? {
+                total = total.saturating_add(sz);
+            }
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT prev_blob_hash FROM file_revisions WHERE prev_blob_hash IS NOT NULL
+             UNION
+             SELECT new_blob_hash FROM file_revisions WHERE new_blob_hash IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            let hash = row?;
+            if protected.contains(&hash) {
+                continue;
+            }
+            if let Some(sz) = cas.blob_size_bytes(&hash)? {
+                total = total.saturating_add(sz);
+            }
         }
     }
     Ok(total)

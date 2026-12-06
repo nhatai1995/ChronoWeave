@@ -120,6 +120,10 @@ impl CasStore {
         &self.root
     }
 
+    pub fn max_file_bytes(&self) -> usize {
+        self.max_file_bytes
+    }
+
     pub fn validate_hash(hash: &str) -> io::Result<()> {
         if hash.len() != 64
             || !hash
@@ -153,6 +157,10 @@ impl CasStore {
         let hash = blake3::hash(bytes).to_hex().to_string();
         let dest = self.blob_path(&hash)?;
         if dest.exists() {
+            // Refresh mtime on dedup hit so concurrent GC orphan sweep respects active reuse.
+            if let Ok(file) = OpenOptions::new().write(true).open(&dest) {
+                let _ = file.set_modified(std::time::SystemTime::now());
+            }
             return Ok(Some(hash));
         }
 

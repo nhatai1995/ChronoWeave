@@ -8,12 +8,13 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::cas::{
-    is_ignored_dir_path, is_sensitive_path, read_file_with_retry, retry_sharing_violation, CasStore,
+    is_binary_or_non_utf8, is_ignored_dir_path, is_sensitive_path, read_file_with_retry,
+    retry_sharing_violation, CasStore,
 };
 use crate::db::{normalize_rel_path, with_immediate_tx};
 use crate::git::{
-    current_branch, is_cwignored, is_gitignored, read_cwignore, read_gitignore_rules,
-    read_head_baseline_filtered, resolve_safe_workspace_rel_path, DirtyKind, git_dirty_files,
+    current_branch, git_dirty_files, is_cwignored, is_gitignored, read_cwignore,
+    read_gitignore_rules, read_head_baseline_filtered, resolve_safe_workspace_rel_path, DirtyKind,
 };
 use crate::graph::capture_file_revision_with_kind;
 
@@ -77,11 +78,13 @@ pub struct RollbackReport {
     pub deleted_files: Vec<String>,
     pub reset_to_head_files: Vec<String>,
     pub untouched_untracked_files: Vec<String>,
+    pub untouched_skipped_files: Vec<String>,
     pub dry_run: bool,
 }
 
 /// Captures all current working-tree dirty files losslessly into Private CAS and records
-/// an entry in the `checkpoints` table.
+/// an entry in the `checkpoints` table. Binary/non-UTF8/oversized dirty files are explicitly
+/// recorded with `kind = "skipped"` so rollback will not overwrite or delete them.
 pub fn create_checkpoint(
     conn: &mut Connection,
     cas: &CasStore,
@@ -110,13 +113,16 @@ pub fn create_checkpoint(
         }
 
         let disk_path = workspace_root.join(&norm);
+        if disk_path.is_dir() {
+            continue;
+        }
+
         match read_file_with_retry(&disk_path) {
             Ok(bytes) => match cas.put_bytes(&norm, &bytes)? {
                 Some(hash) => {
                     let kind = match item.kind {
                         DirtyKind::Added | DirtyKind::Untracked => "added",
-                        DirtyKind::Modified => "modified",
-                        DirtyKind::Deleted => "modified",
+                        DirtyKind::Modified | DirtyKind::Deleted => "modified",
                     };
                     entries_map.insert(
                         norm.clone(),
@@ -129,6 +135,14 @@ pub fn create_checkpoint(
                 }
                 None => {
                     skipped_files += 1;
+                    entries_map.insert(
+                        norm.clone(),
+                        CheckpointEntry {
+                            rel_path: norm,
+                            blob_hash: None,
+                            kind: "skipped".to_string(),
+                        },
+                    );
                 }
             },
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -146,7 +160,7 @@ pub fn create_checkpoint(
     }
 
     let entries: Vec<CheckpointEntry> = entries_map.into_values().collect();
-    let file_count = entries.len();
+    let file_count = entries.iter().filter(|e| e.kind != "skipped").count();
     let manifest = CheckpointManifest {
         version: 1,
         branch: current_branch(workspace_root),
@@ -212,29 +226,42 @@ pub fn list_checkpoints(
     rows.collect()
 }
 
-/// Returns all CAS hashes referenced by live checkpoints (both manifest blobs and every
-/// checkpoint entry blob hash) so GC retention/quota sweeps preserve rollback integrity.
-pub fn collect_checkpoint_protected_hashes(conn: &Connection, cas: &CasStore) -> HashSet<String> {
+/// Returns all CAS hashes referenced by live checkpoints (fail-closed: aborts with `Err`
+/// if any checkpoint manifest cannot be read or parsed so GC never sweeps protected blobs).
+pub fn collect_checkpoint_protected_hashes(
+    conn: &Connection,
+    cas: &CasStore,
+) -> io::Result<HashSet<String>> {
     let mut protected = HashSet::new();
-    let Ok(mut stmt) = conn.prepare("SELECT manifest_hash FROM checkpoints") else {
-        return protected;
-    };
-    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
-        return protected;
-    };
-    for mhash in rows.flatten() {
+    let mut stmt = conn
+        .prepare("SELECT id, manifest_hash FROM checkpoints")
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| io::Error::other(e.to_string()))?;
+
+    for row_res in rows {
+        let (cp_id, mhash) = row_res.map_err(|e| io::Error::other(e.to_string()))?;
         protected.insert(mhash.clone());
-        if let Ok(Some(bytes)) = cas.get_bytes(&mhash) {
-            if let Ok(manifest) = serde_json::from_slice::<CheckpointManifest>(&bytes) {
-                for entry in manifest.entries {
-                    if let Some(bh) = entry.blob_hash {
-                        protected.insert(bh);
-                    }
-                }
+        let bytes = cas.get_bytes(&mhash)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("checkpoint #{cp_id} manifest `{mhash}` missing from CAS"),
+            )
+        })?;
+        let manifest: CheckpointManifest = serde_json::from_slice(&bytes).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("corrupt manifest `{mhash}` for checkpoint #{cp_id}: {e}"),
+            )
+        })?;
+        for entry in manifest.entries {
+            if let Some(bh) = entry.blob_hash {
+                protected.insert(bh);
             }
         }
     }
-    protected
+    Ok(protected)
 }
 
 /// Restores working-tree files from a recorded checkpoint (`id`, `label`, or latest if `None`).
@@ -268,11 +295,18 @@ pub fn rollback_checkpoint(
     let manifest: CheckpointManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("corrupt manifest: {e}")))?;
 
-    // Pre-flight validation + loading all required CAS/HEAD bytes into memory before touching disk.
     enum PlannedOp {
         Write(String, Vec<u8>),
         Delete(String),
         ResetToHead(String, Vec<u8>),
+    }
+
+    impl PlannedOp {
+        fn rel_path(&self) -> &str {
+            match self {
+                Self::Write(p, _) | Self::Delete(p) | Self::ResetToHead(p, _) => p,
+            }
+        }
     }
 
     let mut ops = Vec::new();
@@ -280,6 +314,7 @@ pub fn rollback_checkpoint(
     let mut deleted_files = Vec::new();
     let mut reset_to_head_files = Vec::new();
     let mut untouched_untracked_files = Vec::new();
+    let mut untouched_skipped_files = Vec::new();
     let mut manifest_paths = HashSet::new();
 
     for entry in &manifest.entries {
@@ -296,6 +331,11 @@ pub fn rollback_checkpoint(
             ));
         }
         manifest_paths.insert(normalize_rel_path(&norm));
+
+        if entry.kind == "skipped" {
+            untouched_skipped_files.push(norm);
+            continue;
+        }
 
         match &entry.blob_hash {
             Some(hash) => {
@@ -334,6 +374,21 @@ pub fn rollback_checkpoint(
             continue;
         }
 
+        let disk_path = workspace_root.join(&norm);
+        if disk_path.is_dir() {
+            continue;
+        }
+
+        // Preserve any post-checkpoint binary/non-UTF8/oversized dirty file unless `--force`.
+        if !opts.force && disk_path.exists() {
+            if let Ok(cur_bytes) = read_file_with_retry(&disk_path) {
+                if cur_bytes.len() > cas.max_file_bytes() || is_binary_or_non_utf8(&cur_bytes) {
+                    untouched_skipped_files.push(norm);
+                    continue;
+                }
+            }
+        }
+
         if item.kind == DirtyKind::Untracked {
             if opts.force {
                 deleted_files.push(norm.clone());
@@ -369,6 +424,7 @@ pub fn rollback_checkpoint(
             deleted_files,
             reset_to_head_files,
             untouched_untracked_files,
+            untouched_skipped_files,
             dry_run: true,
         });
     }
@@ -383,6 +439,29 @@ pub fn rollback_checkpoint(
             &safety_label,
             now_ms,
         )?;
+        if !opts.force && safety.skipped_files > 0 {
+            if let Ok(Some(s_bytes)) = cas.get_bytes(&safety.manifest_hash) {
+                if let Ok(s_manifest) = serde_json::from_slice::<CheckpointManifest>(&s_bytes) {
+                    let skipped_in_safety: HashSet<String> = s_manifest
+                        .entries
+                        .into_iter()
+                        .filter(|e| e.kind == "skipped")
+                        .map(|e| normalize_rel_path(&e.rel_path))
+                        .collect();
+                    let blocked: Vec<String> = ops
+                        .iter()
+                        .map(|op| op.rel_path().to_string())
+                        .filter(|p| skipped_in_safety.contains(&normalize_rel_path(p)))
+                        .collect();
+                    if !blocked.is_empty() {
+                        return Err(io::Error::other(format!(
+                            "refusing rollback: safety backup skipped binary/oversized file(s) {}; pass --force to override",
+                            blocked.join(", ")
+                        )));
+                    }
+                }
+            }
+        }
         Some(safety.id)
     } else {
         None
@@ -410,7 +489,7 @@ pub fn rollback_checkpoint(
 
     for (idx, rel) in touched_paths.iter().enumerate() {
         let rev_ts = now_ms + 1 + idx as i64;
-        let _ = capture_file_revision_with_kind(
+        if let Err(e) = capture_file_revision_with_kind(
             conn,
             cas,
             workspace_id,
@@ -422,7 +501,9 @@ pub fn rollback_checkpoint(
             None,
             Some("rollback"),
             rev_ts,
-        )?;
+        ) {
+            eprintln!("cw rollback: warning: failed recording revision for `{rel}`: {e}");
+        }
     }
 
     Ok(RollbackReport {
@@ -433,6 +514,7 @@ pub fn rollback_checkpoint(
         deleted_files,
         reset_to_head_files,
         untouched_untracked_files,
+        untouched_skipped_files,
         dry_run: false,
     })
 }

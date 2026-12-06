@@ -344,17 +344,37 @@ pub fn is_cwignored(rel_path: &str, patterns: &[String]) -> bool {
     false
 }
 
-/// Reads raw non-empty, non-comment pattern lines from `<workspace_root>/.gitignore`.
+const MAX_GITIGNORE_RULES: usize = 2048;
+const MAX_GITIGNORE_RULE_LEN: usize = 512;
+
+/// Reads raw non-empty, non-comment pattern lines from `<workspace_root>/.gitignore`
+/// and `<git_dir>/info/exclude` (bounded to avoid pathological rule sets).
 pub fn read_gitignore_rules(workspace_root: &Path) -> Vec<String> {
-    let path = workspace_root.join(".gitignore");
-    let Ok(raw) = fs::read_to_string(path) else {
-        return Vec::new();
+    let mut rules = Vec::new();
+    let mut collect_from = |path: &Path| {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return;
+        };
+        for line in raw.lines() {
+            if rules.len() >= MAX_GITIGNORE_RULES {
+                break;
+            }
+            let trimmed = line.trim_end_matches(['\r', '\n']).trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('#')
+                || trimmed.len() > MAX_GITIGNORE_RULE_LEN
+            {
+                continue;
+            }
+            rules.push(trimmed.to_string());
+        }
     };
-    raw.lines()
-        .map(|l| l.trim_end_matches(['\r', '\n']).trim())
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(str::to_string)
-        .collect()
+
+    if let Some(git_dir) = resolve_git_dir(workspace_root) {
+        collect_from(&git_dir.join("info").join("exclude"));
+    }
+    collect_from(&workspace_root.join(".gitignore"));
+    rules
 }
 
 /// Evaluates root `.gitignore` rules (last-match-wins, `!` negation, trailing `/`, leading `/`, `*`/`?`/`**`).
@@ -438,84 +458,60 @@ fn matches_gitignore_pattern(rel_path: &str, raw_pat: &str) -> bool {
 fn glob_match_segment(pat: &str, text: &str) -> bool {
     let p: Vec<char> = pat.chars().collect();
     let t: Vec<char> = text.chars().collect();
-    glob_chars_rec(&p, &t, false)
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut match_ti) = (None::<usize>, 0usize);
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            match_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            match_ti += 1;
+            ti = match_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 fn glob_match_path(pat: &str, path: &str) -> bool {
     let p_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
     let t_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    if glob_segs_rec(&p_segs, &t_segs) {
-        return true;
-    }
-    let p: Vec<char> = pat.chars().collect();
-    let t: Vec<char> = path.chars().collect();
-    glob_chars_rec(&p, &t, true)
-}
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut match_ti) = (None::<usize>, 0usize);
 
-fn glob_segs_rec(p: &[&str], t: &[&str]) -> bool {
-    if p.is_empty() {
-        return t.is_empty();
-    }
-    if p[0] == "**" {
-        if glob_segs_rec(&p[1..], t) {
-            return true;
-        }
-        if !t.is_empty() {
-            return glob_segs_rec(p, &t[1..]);
-        }
-        return false;
-    }
-    if t.is_empty() {
-        return false;
-    }
-    glob_match_segment(p[0], t[0]) && glob_segs_rec(&p[1..], &t[1..])
-}
-
-fn glob_chars_rec(p: &[char], t: &[char], allow_star_cross_slash: bool) -> bool {
-    let mut pi = 0usize;
-    let mut ti = 0usize;
-    while pi < p.len() {
-        if p[pi] == '*' {
-            if pi + 1 < p.len() && p[pi + 1] == '*' {
-                while pi + 1 < p.len() && p[pi + 1] == '*' {
-                    pi += 1;
-                }
-                let rest_p = &p[pi + 1..];
-                for skip in ti..=t.len() {
-                    if glob_chars_rec(rest_p, &t[skip..], allow_star_cross_slash) {
-                        return true;
-                    }
-                }
-                return false;
+    while ti < t_segs.len() {
+        if pi < p_segs.len() && p_segs[pi] == "**" {
+            while pi + 1 < p_segs.len() && p_segs[pi + 1] == "**" {
+                pi += 1;
             }
-            let rest_p = &p[pi + 1..];
-            for skip in ti..=t.len() {
-                if glob_chars_rec(rest_p, &t[skip..], allow_star_cross_slash) {
-                    return true;
-                }
-                if skip < t.len() && !allow_star_cross_slash && t[skip] == '/' {
-                    break;
-                }
-            }
-            return false;
-        }
-        if ti >= t.len() {
-            return false;
-        }
-        if p[pi] == '?' {
-            if t[ti] == '/' {
-                return false;
-            }
+            star_pi = Some(pi);
+            match_ti = ti;
+            pi += 1;
+        } else if pi < p_segs.len() && glob_match_segment(p_segs[pi], t_segs[ti]) {
             pi += 1;
             ti += 1;
-        } else if p[pi] == t[ti] {
-            pi += 1;
-            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            match_ti += 1;
+            ti = match_ti;
         } else {
             return false;
         }
     }
-    ti == t.len()
+    while pi < p_segs.len() && p_segs[pi] == "**" {
+        pi += 1;
+    }
+    pi == p_segs.len()
 }
 
 /// Lists dirty working-tree files using `git --no-optional-locks status --porcelain=v2 -z`,
@@ -525,7 +521,7 @@ pub fn git_dirty_files(repo_root: &Path) -> io::Result<Vec<GitDirtyEntry>> {
         .arg("--no-optional-locks")
         .arg("-C")
         .arg(repo_root)
-        .args(["status", "--porcelain=v2", "-z", "--untracked-files=normal"])
+        .args(["status", "--porcelain=v2", "-z", "--untracked-files=all"])
         .output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -543,16 +539,18 @@ pub fn git_dirty_files(repo_root: &Path) -> io::Result<Vec<GitDirtyEntry>> {
             continue;
         }
         let rec = String::from_utf8_lossy(raw_rec);
-        let Some((kind, rel_path)) = parse_porcelain_v2_record(&rec, &mut parts) else {
-            continue;
-        };
-        if is_sensitive_path(&rel_path)
-            || is_ignored_dir_path(&rel_path)
-            || is_cwignored(&rel_path, &cwignore)
-        {
-            continue;
+        for (kind, rel_path) in parse_porcelain_v2_record(&rec, &mut parts) {
+            if rel_path.is_empty()
+                || rel_path.ends_with('/')
+                || repo_root.join(&rel_path).is_dir()
+                || is_sensitive_path(&rel_path)
+                || is_ignored_dir_path(&rel_path)
+                || is_cwignored(&rel_path, &cwignore)
+            {
+                continue;
+            }
+            entries.push(GitDirtyEntry { rel_path, kind });
         }
-        entries.push(GitDirtyEntry { rel_path, kind });
     }
     Ok(entries)
 }
@@ -560,30 +558,36 @@ pub fn git_dirty_files(repo_root: &Path) -> io::Result<Vec<GitDirtyEntry>> {
 fn parse_porcelain_v2_record<'a>(
     rec: &str,
     parts: &mut impl Iterator<Item = &'a [u8]>,
-) -> Option<(DirtyKind, String)> {
+) -> Vec<(DirtyKind, String)> {
+    let mut out = Vec::new();
     if let Some(rest) = rec.strip_prefix("1 ") {
         let mut fields = rest.splitn(8, ' ');
-        let xy = fields.next()?;
-        let path = fields.nth(6)?;
-        return Some((classify_xy(xy), path.replace('\\', "/")));
-    }
-    if let Some(rest) = rec.strip_prefix("2 ") {
+        if let (Some(xy), Some(path)) = (fields.next(), fields.nth(6)) {
+            out.push((classify_xy(xy), path.replace('\\', "/")));
+        }
+    } else if let Some(rest) = rec.strip_prefix("2 ") {
         let mut fields = rest.splitn(9, ' ');
-        let xy = fields.next()?;
-        let new_path = fields.nth(7)?;
-        let _orig_path = parts.next();
-        return Some((classify_xy(xy), new_path.replace('\\', "/")));
-    }
-    if let Some(rest) = rec.strip_prefix("u ") {
+        if let (Some(xy), Some(new_path)) = (fields.next(), fields.nth(7)) {
+            let orig_path = parts.next();
+            out.push((classify_xy(xy), new_path.replace('\\', "/")));
+            if let Some(orig_bytes) = orig_path {
+                let orig = String::from_utf8_lossy(orig_bytes).replace('\\', "/");
+                if !orig.is_empty() {
+                    out.push((DirtyKind::Deleted, orig));
+                }
+            }
+        } else {
+            let _ = parts.next();
+        }
+    } else if let Some(rest) = rec.strip_prefix("u ") {
         let mut fields = rest.splitn(10, ' ');
-        let xy = fields.next()?;
-        let path = fields.nth(8)?;
-        return Some((classify_xy(xy), path.replace('\\', "/")));
+        if let (Some(xy), Some(path)) = (fields.next(), fields.nth(8)) {
+            out.push((classify_xy(xy), path.replace('\\', "/")));
+        }
+    } else if let Some(path) = rec.strip_prefix("? ") {
+        out.push((DirtyKind::Untracked, path.replace('\\', "/")));
     }
-    if let Some(path) = rec.strip_prefix("? ") {
-        return Some((DirtyKind::Untracked, path.replace('\\', "/")));
-    }
-    None
+    out
 }
 
 fn classify_xy(xy: &str) -> DirtyKind {

@@ -92,4 +92,6 @@ pub struct DaemonResponse {
     pub watched_workspaces: Option<usize>,
     #[serde(default)]
     pub uptime_secs: Option<u64>,
+    #[serde(default)]
+    pub version: Option<String>,
 }
