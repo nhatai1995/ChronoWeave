@@ -11,13 +11,27 @@ ChronoWeave captures file edits, shell/build runs, git state, and failures local
 - **`crates/cw-daemon` (`chronoweave-daemon`)** — Singleton background file watcher and local IPC server (User-Only SDDL Named Pipe on Windows; `0600` Unix domain socket with `SO_PEERCRED`/`getpeereid` UID verification and automatic `/tmp` `sun_path` fallback on Linux/macOS).
 - **`crates/cw-mcp` (`chronoweave-mcp`)** — Stdio MCP server exposing `get_work_capsule`, `get_recent_failures`, `trace_file_history`, `search_causal_memory`, and `save_session_handoff`.
 
-## Prerequisites
+## Install
 
-- **Rust**: `>= 1.89` (enforced by `rust-version = "1.89"` and CI MSRV check)
-- **Git**: `git` CLI available on `PATH`
-- SQLite is bundled via `rusqlite` (no system `libsqlite3` required)
+### Prebuilt Binaries (Recommended — SHA256 Verified)
 
-## Build & Install
+**Windows (PowerShell):**
+
+```powershell
+irm https://github.com/nhatai1995/ChronoWeave/releases/latest/download/install.ps1 | iex
+```
+
+**Linux & macOS (`x86_64` / Apple Silicon `arm64`):**
+
+```sh
+curl -fsSL https://github.com/nhatai1995/ChronoWeave/releases/latest/download/install.sh | sh
+```
+
+Both installers download the platform archive plus `SHA256SUMS.txt`, verify the SHA256 checksum before extracting, and stop any running daemon cleanly during upgrades. You can also download archives directly from [GitHub Releases](https://github.com/nhatai1995/ChronoWeave/releases).
+
+### Build from Source
+
+Requires **Rust `>= 1.89`** and **`git`** (SQLite is bundled via `rusqlite`).
 
 ```bash
 cargo build --release --workspace

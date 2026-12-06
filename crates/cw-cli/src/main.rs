@@ -613,7 +613,7 @@ fn main() {
             &overrides,
         )),
         Commands::Version => {
-            println!("cw 0.1.0 (m4)");
+            println!("cw {}", env!("CARGO_PKG_VERSION"));
             0
         }
     };

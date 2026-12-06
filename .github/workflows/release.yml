@@ -1,0 +1,159 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional version label for dry-run packaging (e.g. v0.5.0)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            archive: tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Resolve release tag and verify Cargo.toml version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            EXPECTED="${TAG#v}"
+            ACTUAL="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+            if [[ "$ACTUAL" != "$EXPECTED" ]]; then
+              echo "ERROR: tag $TAG does not match Cargo.toml workspace version $ACTUAL" >&2
+              exit 1
+            fi
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            ACTUAL="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+            TAG="v${ACTUAL}-dryrun"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: "1.100.0"
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binaries
+        run: cargo build --release --workspace --bins --target ${{ matrix.target }}
+
+      - name: Package Windows archive
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $target = "${{ matrix.target }}"
+          $stage = Join-Path $PWD "dist/chronoweave-$tag-$target"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $binDir = "target/$target/release"
+          foreach ($bin in @("cw.exe", "chronoweave-daemon.exe", "chronoweave-mcp.exe")) {
+            Copy-Item -Force (Join-Path $binDir $bin) $stage
+          }
+          Copy-Item -Force "README.md" $stage
+          Copy-Item -Force "NOTICE" $stage
+          $archivePath = Join-Path $PWD "dist/chronoweave-$tag-$target.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $archivePath -Force
+
+      - name: Package Unix archive
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          TARGET="${{ matrix.target }}"
+          STAGE="dist/chronoweave-${TAG}-${TARGET}"
+          mkdir -p "$STAGE"
+          BIN_DIR="target/${TARGET}/release"
+          for bin in cw chronoweave-daemon chronoweave-mcp; do
+            install -m 0755 "${BIN_DIR}/${bin}" "${STAGE}/${bin}"
+          done
+          cp README.md NOTICE "$STAGE/"
+          tar -C "$STAGE" -czf "dist/chronoweave-${TAG}-${TARGET}.tar.gz" cw chronoweave-daemon chronoweave-mcp README.md NOTICE
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/chronoweave-*.${{ matrix.archive }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download all release archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum chronoweave-*.tar.gz chronoweave-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Upload checksums artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-checksums
+          path: dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF#refs/tags/}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/chronoweave-*.tar.gz dist/chronoweave-*.zip dist/SHA256SUMS.txt scripts/install.sh scripts/install.ps1 --clobber
+          else
+            gh release create "$TAG" dist/chronoweave-*.tar.gz dist/chronoweave-*.zip dist/SHA256SUMS.txt scripts/install.sh scripts/install.ps1 \
+              --title "ChronoWeave ${TAG}" \
+              --generate-notes \
+              --verify-tag
+          fi
