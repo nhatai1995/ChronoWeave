@@ -1,9 +1,14 @@
 use std::fs;
+#[cfg(windows)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
+#[cfg(windows)]
+use std::process::Stdio;
+#[cfg(windows)]
 use std::time::Duration;
 
+#[cfg(windows)]
 use rusqlite::Connection;
 use tempfile::TempDir;
 

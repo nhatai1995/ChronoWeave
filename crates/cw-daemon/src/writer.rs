@@ -60,6 +60,7 @@ enum CtrlCmd {
     ShellCmdEnd {
         cwd: String,
         command: String,
+        source: Option<String>,
         shell_session_id: Option<String>,
         exit_code: Option<i32>,
         ok: Option<bool>,
@@ -256,6 +257,7 @@ impl WriterHandle {
         &self,
         cwd: String,
         command: String,
+        source: Option<String>,
         shell_session_id: Option<String>,
         exit_code: Option<i32>,
         ok: Option<bool>,
@@ -270,6 +272,7 @@ impl WriterHandle {
             .send(CtrlCmd::ShellCmdEnd {
                 cwd,
                 command,
+                source,
                 shell_session_id,
                 exit_code,
                 ok,
@@ -559,6 +562,7 @@ fn actor_loop(
                         CtrlCmd::ShellCmdEnd {
                             cwd,
                             command,
+                            source,
                             shell_session_id,
                             exit_code,
                             ok,
@@ -584,6 +588,7 @@ fn actor_loop(
                                 conn,
                                 &cwd,
                                 &command,
+                                source.as_deref(),
                                 shell_session_id.as_deref(),
                                 exit_code,
                                 ok,
@@ -926,6 +931,7 @@ fn handle_shell_cmd_end(
     conn: &mut Connection,
     cwd: &str,
     command: &str,
+    source: Option<&str>,
     shell_session_id: Option<&str>,
     exit_code: Option<i32>,
     ok: Option<bool>,
@@ -947,6 +953,7 @@ fn handle_shell_cmd_end(
         return Ok(false);
     }
 
+    let src = source.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("powershell");
     let ws_root = PathBuf::from(&ws.root_path);
     let branch = current_branch(&ws_root);
     let ts_end = ended_at.unwrap_or(now_ms);
@@ -960,10 +967,10 @@ fn handle_shell_cmd_end(
             "SELECT command_redacted, ended_at, output_excerpt
              FROM command_runs
              WHERE workspace_id = ?1
-               AND source = 'powershell'
-               AND COALESCE(shell_session_id, '') = COALESCE(?2, '')
+               AND source = ?2
+               AND COALESCE(shell_session_id, '') = COALESCE(?3, '')
              ORDER BY id DESC LIMIT 1",
-            params![ws.id, shell_session_id],
+            params![ws.id, src, shell_session_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
@@ -984,7 +991,7 @@ fn handle_shell_cmd_end(
     let session_id = upsert_session(
         conn,
         ws.id,
-        Some("powershell"),
+        Some(src),
         shell_session_id,
         branch.as_deref(),
         ts_end,
@@ -995,7 +1002,7 @@ fn handle_shell_cmd_end(
     let run = NewCommandRun {
         workspace_id: ws.id,
         session_id: Some(session_id),
-        source: "powershell",
+        source: src,
         agent_session_id: shell_session_id,
         shell_session_id,
         command_raw: command,

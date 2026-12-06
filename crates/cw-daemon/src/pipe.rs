@@ -187,13 +187,47 @@ fn is_pipe_already_running(err: &io::Error) -> bool {
 
 #[cfg(not(windows))]
 pub fn bind_pipe_listener(pipe_path: &str) -> io::Result<BoundPipeListener> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
     use tokio::net::UnixListener;
 
     let sock_path = PathBuf::from(pipe_path);
-    if sock_path.exists() {
-        let _ = std::fs::remove_file(&sock_path);
+    if let Some(parent) = sock_path.parent() {
+        crate::security::ensure_private_dir(parent)?;
     }
+
+    match std::fs::symlink_metadata(&sock_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing symlink socket path {}", sock_path.display()),
+                ));
+            }
+            match UnixStream::connect(&sock_path) {
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("daemon socket `{}` is already active", sock_path.display()),
+                    ));
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                    ) =>
+                {
+                    let _ = std::fs::remove_file(&sock_path);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
     let listener = UnixListener::bind(&sock_path)?;
+    std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
     Ok(BoundPipeListener {
         pipe_path: pipe_path.to_string(),
         listener,
@@ -388,6 +422,7 @@ async fn dispatch_request(req: DaemonRequest, ctx: &PipeContext) -> DaemonRespon
         DaemonRequest::ShellCmdEnd {
             cwd,
             command,
+            source,
             shell_session_id,
             exit_code,
             ok,
@@ -406,6 +441,7 @@ async fn dispatch_request(req: DaemonRequest, ctx: &PipeContext) -> DaemonRespon
                 .record_shell_cmd_end(
                     cwd,
                     command,
+                    source,
                     shell_session_id,
                     exit_code,
                     ok,

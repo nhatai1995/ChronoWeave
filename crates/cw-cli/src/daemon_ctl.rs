@@ -926,3 +926,47 @@ pub fn cmd_daemon_gc(overrides: &CliOverrides) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Fail-open single-shot event emitter used by lightweight shell hooks (`bash`, `zsh`, `fish`).
+pub fn cmd_daemon_emit(
+    event: &str,
+    cwd: &str,
+    command: &str,
+    source: Option<&str>,
+    session: Option<&str>,
+    exit_code: Option<i32>,
+    duration_ms: Option<i64>,
+) {
+    if command.trim().is_empty() {
+        return;
+    }
+    let Ok(dir) = data_dir() else {
+        return;
+    };
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+
+    let req = match event.trim().to_ascii_lowercase().as_str() {
+        "start" | "shell_cmd_start" => DaemonRequest::ShellCmdStart {
+            cwd: cwd.to_string(),
+            command: command.to_string(),
+            shell_session_id: session.map(str::to_string),
+            started_at: Some(now_ms),
+        },
+        _ => DaemonRequest::ShellCmdEnd {
+            cwd: cwd.to_string(),
+            command: command.to_string(),
+            source: source.map(str::to_string),
+            shell_session_id: session.map(str::to_string),
+            exit_code,
+            ok: exit_code.map(|c| c == 0),
+            started_at: None,
+            ended_at: Some(now_ms),
+            duration_ms,
+            output: None,
+        },
+    };
+    let _ = send_daemon_request_detailed(&dir, &req, 150);
+}

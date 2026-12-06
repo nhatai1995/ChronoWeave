@@ -114,6 +114,7 @@ pub fn uninstall_powershell_hooks(
 }
 
 /// Checks whether at least one resolved PowerShell profile currently has the ChronoWeave block.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn is_powershell_hook_installed() -> Option<PathBuf> {
     let profiles = resolve_powershell_profiles(None).ok()?;
     for p in profiles {

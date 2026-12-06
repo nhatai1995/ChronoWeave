@@ -1,4 +1,6 @@
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(windows)]
+use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::Command;
@@ -145,7 +147,7 @@ async fn live_daemon_sddl_singleton_watcher_cmd_reconcile_and_stop() {
     }
     assert!(ping_ok, "daemon pipe never became ready: {last_err}");
 
-    // Verify Windows SDDL DACL + FILE_FLAG_FIRST_PIPE_INSTANCE singleton lock.
+    // Verify Windows SDDL DACL + FILE_FLAG_FIRST_PIPE_INSTANCE singleton lock, or Unix socket 0600 + flock singleton.
     #[cfg(windows)]
     {
         let sid = cw_daemon::security::current_user_sid_string().unwrap();
@@ -167,6 +169,30 @@ async fn live_daemon_sddl_singleton_watcher_cmd_reconcile_and_stop() {
             second_bind.is_err(),
             "second first_pipe_instance bind must fail to enforce singleton"
         );
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir_mode = fs::metadata(data.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "data_dir must have 0700 permissions on Unix");
+
+        let endpoint = pipe_full_path(data.path());
+        let sock_mode = fs::metadata(&endpoint).unwrap().permissions().mode() & 0o777;
+        assert_eq!(sock_mode, 0o600, "daemon Unix socket must have 0600 permissions");
+
+        let second_lock = cw_daemon::security::acquire_singleton_lock(data.path(), &endpoint);
+        assert!(
+            second_lock.is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists),
+            "second acquire_singleton_lock must fail with AlreadyExists while daemon is live"
+        );
+
+        let second_bind = cw_daemon::pipe::bind_pipe_listener(&endpoint);
+        assert!(
+            second_bind.is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists),
+            "second bind_pipe_listener must return AlreadyExists without unlinking live socket"
+        );
+        assert!(send_pipe(data.path(), &DaemonRequest::Ping).is_ok_and(|r| r.ok));
     }
 
     // Verify startup reconciliation captured src/offline_before_boot.rs as offline_change.
@@ -265,6 +291,7 @@ async fn live_daemon_sddl_singleton_watcher_cmd_reconcile_and_stop() {
             &DaemonRequest::ShellCmdEnd {
                 cwd: cwd_str.clone(),
                 command: "git status".to_string(),
+                source: None,
                 shell_session_id: Some("ps-test-empty".to_string()),
                 exit_code: Some(0),
                 ok: Some(true),
@@ -303,6 +330,7 @@ async fn live_daemon_sddl_singleton_watcher_cmd_reconcile_and_stop() {
         &DaemonRequest::ShellCmdEnd {
             cwd: cwd_str.clone(),
             command: "cargo test".to_string(),
+            source: None,
             shell_session_id: Some("ps-test-1".to_string()),
             exit_code: Some(1),
             ok: Some(false),
@@ -323,6 +351,7 @@ async fn live_daemon_sddl_singleton_watcher_cmd_reconcile_and_stop() {
         &DaemonRequest::ShellCmdEnd {
             cwd: cwd_str.clone(),
             command: "cargo test".to_string(),
+            source: None,
             shell_session_id: Some("ps-test-1".to_string()),
             exit_code: Some(1),
             ok: Some(false),
@@ -344,6 +373,7 @@ async fn live_daemon_sddl_singleton_watcher_cmd_reconcile_and_stop() {
         &DaemonRequest::ShellCmdEnd {
             cwd: cwd_str,
             command: "cargo clippy --all-targets".to_string(),
+            source: None,
             shell_session_id: Some("ps-test-1".to_string()),
             exit_code: Some(0),
             ok: Some(true),

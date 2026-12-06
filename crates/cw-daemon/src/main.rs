@@ -64,6 +64,19 @@ async fn main() {
         }
     });
 
+    #[cfg(unix)]
+    {
+        let term_tx = shutdown_tx.clone();
+        tokio::spawn(async move {
+            use tokio::signal::unix::{signal, SignalKind};
+            if let Ok(mut sig) = signal(SignalKind::terminate()) {
+                sig.recv().await;
+                info!("received SIGTERM shutdown signal");
+                let _ = term_tx.send(true);
+            }
+        });
+    }
+
     #[cfg(windows)]
     if std::env::var_os("CW_ALLOW_ELEVATED_DAEMON").is_none()
         && cw_daemon::security::is_process_elevated().unwrap_or(false)

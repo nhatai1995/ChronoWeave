@@ -33,10 +33,15 @@ pub fn pipe_full_path(data_dir: &Path) -> String {
     }
     #[cfg(not(windows))]
     {
-        data_dir
-            .join(format!("{short}.sock"))
-            .to_string_lossy()
-            .into_owned()
+        let cand = data_dir.join(format!("{short}.sock"));
+        if cand.to_string_lossy().len() > 100 {
+            data_dir
+                .join("cw.sock")
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            cand.to_string_lossy().into_owned()
+        }
     }
 }
 
@@ -65,6 +70,8 @@ pub enum DaemonRequest {
     ShellCmdEnd {
         cwd: String,
         command: String,
+        #[serde(default)]
+        source: Option<String>,
         #[serde(default)]
         shell_session_id: Option<String>,
         #[serde(default)]

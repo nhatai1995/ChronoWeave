@@ -20,6 +20,7 @@ use crate::common::{
 use crate::daemon_ctl::{
     find_daemon_binary, send_daemon_request, send_daemon_request_detailed, DaemonIpcError,
 };
+#[cfg(windows)]
 use crate::setup_ps::is_powershell_hook_installed;
 
 pub fn cmd_init(path: Option<&Path>, overrides: &CliOverrides) -> Result<(), String> {
@@ -440,6 +441,19 @@ pub fn cmd_doctor(workspace: Option<&Path>, overrides: &CliOverrides) -> bool {
         );
     }
 
+    let cursor_hooks = ctx.workspace_root.join(".cursor").join("hooks.json");
+    let has_cursor_hooks = fs::read_to_string(&cursor_hooks)
+        .map(|s| s.contains("hook cursor"))
+        .unwrap_or(false);
+    if has_cursor_hooks {
+        println!("[OK] cursor hooks: installed in {}", cursor_hooks.display());
+    } else {
+        println!(
+            "[WARN] cursor hooks: not found in {} (run `cw hook install --client cursor`)",
+            cursor_hooks.display()
+        );
+    }
+
     let mcp_name = if cfg!(windows) {
         "chronoweave-mcp.exe"
     } else {
@@ -480,10 +494,24 @@ pub fn cmd_doctor(workspace: Option<&Path>, overrides: &CliOverrides) -> bool {
         }
     }
 
-    if let Some(ps_path) = is_powershell_hook_installed() {
-        println!("[OK] powershell hook: installed in {}", ps_path.display());
-    } else {
-        println!("[WARN] powershell hook: not found (run `cw setup`)");
+    #[cfg(windows)]
+    {
+        if let Some(ps_path) = is_powershell_hook_installed() {
+            println!("[OK] powershell hook: installed in {}", ps_path.display());
+        } else {
+            println!("[WARN] powershell hook: not found (run `cw setup`)");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let unix_hooks = crate::setup_unix::is_unix_shell_hook_installed();
+        if unix_hooks.is_empty() {
+            println!("[WARN] unix shell hooks: not found in bash/zsh/fish profiles (run `cw setup`)");
+        } else {
+            for (sh, path) in unix_hooks {
+                println!("[OK] {} hook: installed in {}", sh.as_str(), path.display());
+            }
+        }
     }
 
     healthy

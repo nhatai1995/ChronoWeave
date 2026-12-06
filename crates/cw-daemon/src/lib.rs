@@ -2,6 +2,9 @@ pub mod debounce;
 pub mod pipe;
 #[cfg(windows)]
 pub mod security;
+#[cfg(not(windows))]
+#[path = "security_unix.rs"]
+pub mod security;
 pub mod watcher;
 pub mod writer;
 
@@ -32,7 +35,6 @@ pub async fn run_daemon_with_shutdown(
 ) -> io::Result<()> {
     let pipe_path = endpoint_for_data_dir(&data_dir);
     // R1 + F5: Acquire singleton lock FIRST and keep it alive until SQLite WAL shutdown finishes.
-    #[cfg(windows)]
     let _singleton_lock = crate::security::acquire_singleton_lock(&data_dir, &pipe_path)?;
     // Bind singleton IPC endpoint BEFORE opening SQLite WAL or starting watchers.
     let bound_pipe = bind_pipe_listener(&pipe_path)?;

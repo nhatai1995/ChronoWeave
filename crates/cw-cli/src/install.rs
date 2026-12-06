@@ -25,6 +25,14 @@ const CLAUDE_HOOK_EVENTS: &[(&str, &str)] = &[
 const AGY_TOOL_MATCHER: &str =
     "run_command|edit_file|write_file|replace_file_content|multi_replace_file_content";
 
+const CURSOR_HOOK_EVENTS: &[&str] = &[
+    "beforeShellExecution",
+    "afterShellExecution",
+    "afterFileEdit",
+    "beforeSubmitPrompt",
+    "stop",
+];
+
 pub fn install_hooks(
     client: &str,
     dry_run: bool,
@@ -37,8 +45,11 @@ pub fn install_hooks(
     if client.eq_ignore_ascii_case("antigravity") {
         return install_antigravity_hooks(dry_run, global, workspace);
     }
+    if client.eq_ignore_ascii_case("cursor") {
+        return install_cursor_hooks(dry_run, global, workspace);
+    }
     Err(format!(
-        "unsupported hook client `{client}` (supported: claude-code, antigravity)"
+        "unsupported hook client `{client}` (supported: claude-code, antigravity, cursor)"
     ))
 }
 
@@ -142,6 +153,39 @@ fn install_antigravity_hooks(
     Ok(())
 }
 
+fn install_cursor_hooks(
+    dry_run: bool,
+    global: bool,
+    workspace: Option<&Path>,
+) -> Result<(), String> {
+    let target = resolve_cursor_hooks_path(global, workspace)?;
+    let exe_cmd_prefix = resolve_cw_exe_command(true)?;
+    let mut root = read_json_object(&target)?;
+
+    if !root.contains_key("version") {
+        root.insert("version".to_string(), json!(1));
+    }
+    let hooks_obj = ensure_object_field(&mut root, "hooks");
+    strip_cursor_chronoweave_hooks(hooks_obj);
+
+    for event in CURSOR_HOOK_EVENTS {
+        let cmd = format!("{exe_cmd_prefix} hook cursor {event}");
+        let arr = ensure_array_field(hooks_obj, event);
+        arr.push(json!({ "command": cmd }));
+    }
+
+    let pretty = serde_json::to_string_pretty(&Value::Object(root)).map_err(|e| e.to_string())?;
+    if dry_run {
+        println!("[dry-run] Target: {}", target.display());
+        println!("{pretty}");
+        return Ok(());
+    }
+
+    write_atomic_with_backup(&target, format!("{pretty}\n").as_bytes())?;
+    println!("Installed ChronoWeave Cursor hooks into {}", target.display());
+    Ok(())
+}
+
 pub fn uninstall_hooks(
     client: &str,
     global: bool,
@@ -154,7 +198,11 @@ pub fn uninstall_hooks(
     if client.eq_ignore_ascii_case("all") {
         uninstall_hooks("claude-code", global, false, dry_run, workspace, profile, overrides)?;
         uninstall_hooks("antigravity", global, false, dry_run, workspace, profile, overrides)?;
+        uninstall_hooks("cursor", global, false, dry_run, workspace, profile, overrides)?;
+        #[cfg(windows)]
         uninstall_hooks("powershell", global, purge_data, dry_run, workspace, profile, overrides)?;
+        #[cfg(not(windows))]
+        uninstall_hooks("unix-shell", global, purge_data, dry_run, workspace, profile, overrides)?;
         if !dry_run {
             let _ = crate::daemon_ctl::cmd_daemon_stop();
         }
@@ -200,14 +248,46 @@ pub fn uninstall_hooks(
         } else {
             println!("No Antigravity hooks found at {}", target.display());
         }
+    } else if client.eq_ignore_ascii_case("cursor") {
+        let target = resolve_cursor_hooks_path(global, workspace)?;
+        if target.exists() {
+            let mut root = read_json_object(&target)?;
+            if let Some(Value::Object(hooks_obj)) = root.get_mut("hooks") {
+                strip_cursor_chronoweave_hooks(hooks_obj);
+                if hooks_obj.is_empty() {
+                    root.remove("hooks");
+                }
+            }
+            let pretty =
+                serde_json::to_string_pretty(&Value::Object(root)).map_err(|e| e.to_string())?;
+            if dry_run {
+                println!("[dry-run] Uninstall target: {}", target.display());
+                println!("{pretty}");
+            } else {
+                write_atomic_with_backup(&target, format!("{pretty}\n").as_bytes())?;
+                println!("Removed ChronoWeave hooks from {}", target.display());
+            }
+        } else {
+            println!("No Cursor hooks found at {}", target.display());
+        }
     } else if client.eq_ignore_ascii_case("powershell") {
         crate::setup_ps::uninstall_powershell_hooks(dry_run, profile)?;
         if !dry_run {
             let _ = crate::daemon_ctl::cmd_daemon_stop();
         }
+    } else if client.eq_ignore_ascii_case("unix-shell") {
+        crate::setup_unix::uninstall_unix_shell_hooks(None, dry_run, profile)?;
+        if !dry_run {
+            let _ = crate::daemon_ctl::cmd_daemon_stop();
+        }
+    } else if let Some(sh) = crate::setup_unix::UnixShell::parse(client) {
+        crate::setup_unix::uninstall_unix_shell_hooks(Some(sh), dry_run, profile)?;
+        if !dry_run {
+            let _ = crate::daemon_ctl::cmd_daemon_stop();
+        }
     } else {
         return Err(format!(
-            "unsupported hook client `{client}` (supported: claude-code, antigravity, powershell, all)"
+            "unsupported hook client `{client}` (supported: claude-code, antigravity, cursor, powershell, bash, zsh, fish, unix-shell, all)"
         ));
     }
 
@@ -251,6 +331,18 @@ fn resolve_antigravity_hooks_path(global: bool, workspace: Option<&Path>) -> Res
     }
     let root = resolve_workspace_root(workspace).map_err(|e| format!("workspace error: {e}"))?;
     Ok(root.join(".agents").join("hooks.json"))
+}
+
+fn resolve_cursor_hooks_path(global: bool, workspace: Option<&Path>) -> Result<PathBuf, String> {
+    if global {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .ok_or_else(|| "could not determine home directory".to_string())?;
+        return Ok(home.join(".cursor").join("hooks.json"));
+    }
+    let root = resolve_workspace_root(workspace).map_err(|e| format!("workspace error: {e}"))?;
+    Ok(root.join(".cursor").join("hooks.json"))
 }
 
 pub(crate) fn resolve_cw_exe_command(forward_slashes: bool) -> Result<String, String> {
@@ -334,6 +426,42 @@ fn is_chronoweave_hook(hook_val: &Value) -> bool {
         .get("command")
         .and_then(|v| v.as_str())
         .is_some_and(|cmd| cmd.contains("hook claude-code"))
+}
+
+fn strip_cursor_chronoweave_hooks(hooks_obj: &mut Map<String, Value>) {
+    let mut empty_events = Vec::new();
+    for (event, val) in hooks_obj.iter_mut() {
+        let Some(entries) = val.as_array_mut() else {
+            continue;
+        };
+        entries.retain_mut(|entry| {
+            let Some(obj) = entry.as_object_mut() else {
+                return true;
+            };
+            if obj
+                .get("command")
+                .and_then(|v| v.as_str())
+                .is_some_and(|cmd| cmd.contains("hook cursor"))
+            {
+                return false;
+            }
+            if let Some(Value::Array(inner_hooks)) = obj.get_mut("hooks") {
+                inner_hooks.retain(|h| {
+                    !h.get("command")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|cmd| cmd.contains("hook cursor"))
+                });
+                return !inner_hooks.is_empty();
+            }
+            true
+        });
+        if entries.is_empty() {
+            empty_events.push(event.clone());
+        }
+    }
+    for ev in empty_events {
+        hooks_obj.remove(&ev);
+    }
 }
 
 pub(crate) fn write_atomic_with_backup(target: &Path, bytes: &[u8]) -> Result<(), String> {

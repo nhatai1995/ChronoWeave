@@ -1,4 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+#[cfg(target_os = "linux")]
+use std::collections::HashSet;
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -22,6 +25,81 @@ const ERROR_RESCAN_MAX_MS: u64 = 60_000;
 const ERROR_RESCAN_MAX_RETRIES: u32 = 5;
 const ERROR_RESCAN_SLOW_POLL_MS: u64 = 5 * 60 * 1000;
 const ACTIVE_CMD_TTL_SECS: u64 = 30 * 60;
+pub const MAX_LINUX_WATCH_DIRS: usize = 4096;
+
+/// Result of enumerating non-ignored watchable directories under a workspace root.
+#[derive(Debug, Clone)]
+pub struct WatchableDirs {
+    pub dirs: Vec<PathBuf>,
+    pub truncated: bool,
+}
+
+/// Collects watchable directories via iterative BFS, skipping symlinks, `.git`, build caches,
+/// sensitive paths, `.cwignore`, and `.gitignore` matches, bounded by `max_dirs`.
+pub fn collect_watchable_dirs(
+    root: &Path,
+    cwignore: &[String],
+    gitignore: &[String],
+    max_dirs: usize,
+) -> WatchableDirs {
+    collect_watchable_dirs_from(root, root, cwignore, gitignore, max_dirs)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn collect_watchable_dirs_from(
+    ws_root: &Path,
+    start_dir: &Path,
+    cwignore: &[String],
+    gitignore: &[String],
+    max_dirs: usize,
+) -> WatchableDirs {
+    let mut dirs = Vec::new();
+    let mut truncated = false;
+    if max_dirs == 0 || !start_dir.is_dir() {
+        return WatchableDirs { dirs, truncated };
+    }
+
+    let mut queue = VecDeque::new();
+    queue.push_back(start_dir.to_path_buf());
+
+    while let Some(dir) = queue.pop_front() {
+        if dirs.len() >= max_dirs {
+            truncated = true;
+            break;
+        }
+        if let Some(rel) = strip_prefix_norm(ws_root, &dir) {
+            if !rel.is_empty()
+                && (is_ignored_dir_path(&rel)
+                    || is_sensitive_path(&rel)
+                    || is_cwignored(&rel, cwignore)
+                    || is_gitignored(&rel, gitignore))
+            {
+                continue;
+            }
+        }
+        dirs.push(dir.clone());
+
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            children.push(entry.path());
+        }
+        children.sort();
+        for child in children {
+            queue.push_back(child);
+        }
+    }
+
+    WatchableDirs { dirs, truncated }
+}
 
 /// One backoff schedule step for `ErrorBackoffState` (`A1`): either exponential retry
 /// (`3s..48s`) or the bounded 5-minute slow-poll recovery fallback.
@@ -158,7 +236,10 @@ struct WatchedWorkspace {
     root: PathBuf,
     norm_root: String,
     git_dir: Option<PathBuf>,
-    _watcher: RecommendedWatcher,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    watcher: RecommendedWatcher,
+    #[cfg(target_os = "linux")]
+    watched_dirs: HashSet<PathBuf>,
     debouncer: PathDebouncer,
     cwignore: Vec<String>,
     gitignore: Vec<String>,
@@ -267,15 +348,74 @@ impl WatcherManager {
                 }
             };
 
-            if let Err(e) = watcher.watch(&canon_root, RecursiveMode::Recursive) {
-                warn!(ws = ws_id, root = %canon_root.display(), err = %e, "failed watching root");
-                continue;
-            }
-
-            info!(ws = ws_id, root = %canon_root.display(), "attached recursive workspace watcher");
             let git_dir = resolve_git_dir(&canon_root);
             let cwignore = read_cwignore(&canon_root);
             let gitignore = read_gitignore_rules(&canon_root);
+
+            #[cfg(not(target_os = "linux"))]
+            {
+                if let Err(e) = watcher.watch(&canon_root, RecursiveMode::Recursive) {
+                    warn!(ws = ws_id, root = %canon_root.display(), err = %e, "failed watching root");
+                    continue;
+                }
+                info!(ws = ws_id, root = %canon_root.display(), "attached recursive workspace watcher");
+            }
+
+            #[cfg(target_os = "linux")]
+            let watched_dirs = {
+                let collected = collect_watchable_dirs(
+                    &canon_root,
+                    &cwignore,
+                    &gitignore,
+                    MAX_LINUX_WATCH_DIRS,
+                );
+                if collected.truncated {
+                    warn!(
+                        ws = ws_id,
+                        root = %canon_root.display(),
+                        limit = MAX_LINUX_WATCH_DIRS,
+                        "Linux directory-walk watch count truncated at cap; remaining directories rely on periodic rescan"
+                    );
+                }
+                let mut set = HashSet::new();
+                for dir in &collected.dirs {
+                    match watcher.watch(dir, RecursiveMode::NonRecursive) {
+                        Ok(()) => {
+                            set.insert(dir.clone());
+                        }
+                        Err(e) => {
+                            debug!(ws = ws_id, dir = %dir.display(), err = %e, "failed watching linux directory");
+                        }
+                    }
+                }
+                if set.is_empty() {
+                    if let Err(e) = watcher.watch(&canon_root, RecursiveMode::NonRecursive) {
+                        warn!(ws = ws_id, root = %canon_root.display(), err = %e, "failed watching linux workspace root");
+                        continue;
+                    }
+                    set.insert(canon_root.clone());
+                }
+                if let Some(ref gdir) = git_dir {
+                    for gwatch in [
+                        gdir.clone(),
+                        gdir.join("rebase-merge"),
+                        gdir.join("rebase-apply"),
+                    ] {
+                        if gwatch.is_dir() && set.len() < MAX_LINUX_WATCH_DIRS {
+                            if watcher.watch(&gwatch, RecursiveMode::NonRecursive).is_ok() {
+                                set.insert(gwatch);
+                            }
+                        }
+                    }
+                }
+                info!(
+                    ws = ws_id,
+                    root = %canon_root.display(),
+                    dirs = set.len(),
+                    "attached linux non-recursive directory-walk watcher"
+                );
+                set
+            };
 
             self.workspaces.insert(
                 ws_id,
@@ -284,7 +424,9 @@ impl WatcherManager {
                     root: canon_root.clone(),
                     norm_root: ws.root_path.clone(),
                     git_dir,
-                    _watcher: watcher,
+                    watcher,
+                    #[cfg(target_os = "linux")]
+                    watched_dirs,
                     debouncer: PathDebouncer::new(Duration::from_millis(DEBOUNCE_MS)),
                     cwignore,
                     gitignore,
@@ -489,11 +631,68 @@ impl WatcherManager {
             }
 
             if path.is_dir() {
+                #[cfg(target_os = "linux")]
+                Self::attach_linux_subdir_watches(ws, path, now);
                 continue;
             }
 
             // A1: Live notify events must NEVER reset `ws.rescan` error backoff; only clean reconciles reset.
             ws.debouncer.push(PathBuf::from(rel_path), now);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn attach_linux_subdir_watches(ws: &mut WatchedWorkspace, dir: &Path, now: Instant) {
+        if fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            return;
+        }
+        let remaining = MAX_LINUX_WATCH_DIRS.saturating_sub(ws.watched_dirs.len());
+        if remaining == 0 {
+            return;
+        }
+        let collected =
+            collect_watchable_dirs_from(&ws.root, dir, &ws.cwignore, &ws.gitignore, remaining);
+        if collected.truncated {
+            ws.rescan.on_catch_up();
+        }
+        for subdir in collected.dirs {
+            if let Some(rel) = strip_prefix_norm(&ws.root, &subdir) {
+                if !rel.is_empty()
+                    && (is_ignored_dir_path(&rel)
+                        || is_sensitive_path(&rel)
+                        || is_cwignored(&rel, &ws.cwignore)
+                        || is_gitignored(&rel, &ws.gitignore))
+                {
+                    continue;
+                }
+            }
+            if ws.watched_dirs.contains(&subdir) {
+                continue;
+            }
+            if ws.watcher.watch(&subdir, RecursiveMode::NonRecursive).is_ok() {
+                ws.watched_dirs.insert(subdir.clone());
+                // Close mkdir-then-write race: enqueue immediate non-ignored files inside new subdir.
+                if let Ok(entries) = fs::read_dir(&subdir) {
+                    for entry in entries.flatten() {
+                        let Ok(ft) = entry.file_type() else {
+                            continue;
+                        };
+                        if ft.is_symlink() || !ft.is_file() {
+                            continue;
+                        }
+                        if let Some(file_rel) = strip_prefix_norm(&ws.root, &entry.path()) {
+                            if !file_rel.is_empty()
+                                && !is_ignored_dir_path(&file_rel)
+                                && !is_sensitive_path(&file_rel)
+                                && !is_cwignored(&file_rel, &ws.cwignore)
+                                && !is_gitignored(&file_rel, &ws.gitignore)
+                            {
+                                ws.debouncer.push(PathBuf::from(file_rel), now);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -635,5 +834,46 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(writer.shutdown());
+    }
+
+    #[test]
+    fn collect_watchable_dirs_skips_ignored_and_caps_at_max_dirs() {
+        let repo = TempDir::new().unwrap();
+        let r = repo.path();
+        for rel in [
+            "src/nested",
+            "tests",
+            ".git/objects",
+            "target/debug",
+            "node_modules/pkg",
+            "dist/out",
+            "vendor_gen/sub",
+        ] {
+            fs::create_dir_all(r.join(rel)).unwrap();
+        }
+        let gitignore = vec!["dist".to_string()];
+        let cwignore = vec!["vendor_gen/".to_string()];
+
+        let all = super::collect_watchable_dirs(r, &cwignore, &gitignore, 64);
+        assert!(!all.truncated);
+        let has_rel = |want: &str| {
+            all.dirs.iter().any(|d| {
+                super::strip_prefix_norm(r, d).as_deref() == Some(want)
+            })
+        };
+        assert!(has_rel(""));
+        assert!(has_rel("src"));
+        assert!(has_rel("src/nested"));
+        assert!(has_rel("tests"));
+        assert!(!has_rel(".git"));
+        assert!(!has_rel(".git/objects"));
+        assert!(!has_rel("target"));
+        assert!(!has_rel("node_modules"));
+        assert!(!has_rel("dist"));
+        assert!(!has_rel("vendor_gen"));
+
+        let capped = super::collect_watchable_dirs(r, &cwignore, &gitignore, 2);
+        assert!(capped.truncated);
+        assert_eq!(capped.dirs.len(), 2);
     }
 }

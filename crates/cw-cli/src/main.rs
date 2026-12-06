@@ -3,11 +3,13 @@ mod common;
 mod daemon_ctl;
 mod hook_antigravity;
 mod hook_claude;
+mod hook_cursor;
 mod install;
 mod mcp_install;
 mod plugin_install;
 mod run_cmd;
 mod setup_ps;
+mod setup_unix;
 
 use std::path::PathBuf;
 
@@ -127,8 +129,10 @@ enum Commands {
         #[arg(long)]
         workspace: Option<PathBuf>,
     },
-    /// Installs PowerShell prompt hook (and optional build/test wrappers) and starts the daemon.
+    /// Installs shell prompt hooks (PowerShell/bash/zsh/fish) and starts the daemon.
     Setup {
+        #[arg(long, default_value = "auto")]
+        shell: String,
         #[arg(long)]
         wrap_build: bool,
         #[arg(long)]
@@ -170,6 +174,10 @@ enum HookAction {
     },
     /// Antigravity lifecycle hook entrypoint (reads JSON payload from stdin, always fail-open).
     Antigravity {
+        event: String,
+    },
+    /// Cursor lifecycle hook entrypoint (reads JSON payload from stdin, always fail-open).
+    Cursor {
         event: String,
     },
     /// Installs ChronoWeave lifecycle hooks safely into client settings.
@@ -225,6 +233,24 @@ enum DaemonAction {
     Status,
     /// Runs retention and CAS disk quota garbage collection now.
     Gc,
+    /// Internal fail-open event emitter invoked by bash/zsh/fish shell hooks.
+    #[command(hide = true)]
+    Emit {
+        #[arg(long)]
+        event: String,
+        #[arg(long)]
+        cwd: String,
+        #[arg(long)]
+        command: String,
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        exit_code: Option<i32>,
+        #[arg(long)]
+        duration_ms: Option<i64>,
+    },
 }
 
 fn main() {
@@ -245,6 +271,10 @@ fn main() {
             }
             HookAction::Antigravity { event } => {
                 hook_antigravity::run_hook(&event, &overrides);
+                0
+            }
+            HookAction::Cursor { event } => {
+                hook_cursor::run_hook(&event, &overrides);
                 0
             }
             HookAction::Install {
@@ -408,11 +438,13 @@ fn main() {
             &overrides,
         )),
         Commands::Setup {
+            shell,
             wrap_build,
             dry_run,
             profile,
             no_start_daemon,
-        } => run_unit(setup_ps::cmd_setup(
+        } => run_unit(setup_unix::cmd_setup_dispatch(
+            &shell,
             wrap_build,
             dry_run,
             profile.as_deref(),
@@ -424,6 +456,26 @@ fn main() {
             DaemonAction::Stop => run_unit(daemon_ctl::cmd_daemon_stop()),
             DaemonAction::Status => run_unit(daemon_ctl::cmd_daemon_status()),
             DaemonAction::Gc => run_unit(daemon_ctl::cmd_daemon_gc(&overrides)),
+            DaemonAction::Emit {
+                event,
+                cwd,
+                command,
+                source,
+                session,
+                exit_code,
+                duration_ms,
+            } => {
+                daemon_ctl::cmd_daemon_emit(
+                    &event,
+                    &cwd,
+                    &command,
+                    source.as_deref(),
+                    session.as_deref(),
+                    exit_code,
+                    duration_ms,
+                );
+                0
+            }
         },
         Commands::Uninstall {
             client,
