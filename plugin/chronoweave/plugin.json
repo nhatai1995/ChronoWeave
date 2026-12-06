@@ -1,0 +1,10 @@
+{
+  "name": "chronoweave",
+  "displayName": "ChronoWeave",
+  "description": "Causal context engine for cross-agent session resume, failure root-cause tracing, and lossless local checkpoints.",
+  "suggestedPrompts": [
+    "Summarize recent failures and active work from ChronoWeave",
+    "Trace why the failing test broke and check for reverted edits",
+    "Save a ChronoWeave handoff note for the next session"
+  ]
+}

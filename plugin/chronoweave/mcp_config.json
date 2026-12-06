@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "chronoweave": {
+      "command": "chronoweave-mcp",
+      "args": []
+    }
+  }
+}
