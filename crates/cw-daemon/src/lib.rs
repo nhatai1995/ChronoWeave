@@ -15,7 +15,7 @@ use cw_core::config::CwConfig;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
-use crate::pipe::{endpoint_for_data_dir, serve_pipe, PipeContext};
+use crate::pipe::{bind_pipe_listener, endpoint_for_data_dir, serve_pipe, PipeContext};
 use crate::watcher::WatcherManager;
 use crate::writer::WriterHandle;
 
@@ -30,6 +30,10 @@ pub async fn run_daemon_with_shutdown(
     shutdown_tx: watch::Sender<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> io::Result<()> {
+    // Bind singleton IPC endpoint BEFORE opening SQLite WAL or starting watchers.
+    let pipe_path = endpoint_for_data_dir(&data_dir);
+    let bound_pipe = bind_pipe_listener(&pipe_path)?;
+
     let logs_dir = data_dir.join("logs");
     let _ = fs::create_dir_all(&logs_dir);
     prune_logs_over_quota(&logs_dir, LOG_QUOTA_BYTES);
@@ -44,7 +48,6 @@ pub async fn run_daemon_with_shutdown(
         }
     }
 
-    let pipe_path = endpoint_for_data_dir(&data_dir);
     let ctx = PipeContext {
         pipe_path: pipe_path.clone(),
         started_at: Instant::now(),
@@ -55,7 +58,7 @@ pub async fn run_daemon_with_shutdown(
 
     let mut pipe_handle = tokio::spawn({
         let rx = shutdown_rx.clone();
-        async move { serve_pipe(ctx, rx).await }
+        async move { serve_pipe(bound_pipe, ctx, rx).await }
     });
 
     let mut fast_tick = tokio::time::interval(Duration::from_millis(100));

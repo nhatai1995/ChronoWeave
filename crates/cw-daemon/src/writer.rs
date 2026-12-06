@@ -1,5 +1,6 @@
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread;
 
 use cw_core::cas::CasStore;
@@ -12,9 +13,13 @@ use cw_core::graph::{
     record_command_run_with_status, update_workspace_branch, upsert_session, NewCommandRun,
     WorkspaceInfo,
 };
-use rusqlite::Connection;
+use cw_core::redactor::SecretRedactor;
+use rusqlite::{params, Connection, OptionalExtension};
 use tokio::sync::oneshot;
 use tracing::{debug, error, warn};
+
+const WRITER_CHANNEL_CAP: usize = 4096;
+const FILE_BATCH_MAX: usize = 64;
 
 #[derive(Debug)]
 pub enum WriterCmd {
@@ -62,15 +67,15 @@ pub enum WriterCmd {
     },
 }
 
-/// Asynchronous handle to the single dedicated SQLite Writer Actor thread.
+/// Asynchronous handle to the single dedicated bounded SQLite Writer Actor thread.
 #[derive(Clone, Debug)]
 pub struct WriterHandle {
-    tx: Sender<WriterCmd>,
+    tx: SyncSender<WriterCmd>,
 }
 
 impl WriterHandle {
     pub fn spawn(data_dir: PathBuf, cfg: CwConfig) -> Result<Self, String> {
-        let (tx, rx) = mpsc::channel::<WriterCmd>();
+        let (tx, rx) = mpsc::sync_channel::<WriterCmd>(WRITER_CHANNEL_CAP);
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
         thread::Builder::new()
@@ -109,16 +114,22 @@ impl WriterHandle {
         rel_path: String,
         now_ms: i64,
     ) {
-        let _ = self.tx.send(WriterCmd::FileChanged {
+        match self.tx.try_send(WriterCmd::FileChanged {
             workspace_id,
             workspace_root,
             rel_path,
             now_ms,
-        });
+        }) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                warn!(ws = workspace_id, "writer channel full; dropping burst file event (will catch up via reconcile)");
+            }
+            Err(TrySendError::Disconnected(_)) => {}
+        }
     }
 
     pub fn send_branch_changed(&self, workspace_id: i64, workspace_root: PathBuf) {
-        let _ = self.tx.send(WriterCmd::BranchChanged {
+        let _ = self.tx.try_send(WriterCmd::BranchChanged {
             workspace_id,
             workspace_root,
         });
@@ -212,7 +223,17 @@ fn actor_loop(
     cfg: &CwConfig,
     rx: mpsc::Receiver<WriterCmd>,
 ) {
-    while let Ok(cmd) = rx.recv() {
+    let mut deferred: Option<WriterCmd> = None;
+
+    loop {
+        let cmd = match deferred.take() {
+            Some(c) => c,
+            None => match rx.recv() {
+                Ok(c) => c,
+                Err(_) => break,
+            },
+        };
+
         match cmd {
             WriterCmd::FileChanged {
                 workspace_id,
@@ -220,29 +241,28 @@ fn actor_loop(
                 rel_path,
                 now_ms,
             } => {
-                if is_workspace_paused(conn, workspace_id) {
-                    continue;
-                }
-                match capture_file_revision(
-                    conn,
-                    cas,
-                    workspace_id,
-                    &workspace_root,
-                    None,
-                    "daemon",
-                    None,
-                    &rel_path,
-                    None,
-                    now_ms,
-                ) {
-                    Ok(Some(rev)) => {
-                        debug!(ws = workspace_id, rel = %rel_path, seq = rev.seq, "daemon captured file revision");
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        warn!(ws = workspace_id, rel = %rel_path, err = %e, "daemon file capture failed");
+                let mut batch = Vec::with_capacity(FILE_BATCH_MAX);
+                batch.push((workspace_id, workspace_root, rel_path, now_ms));
+
+                while batch.len() < FILE_BATCH_MAX {
+                    match rx.try_recv() {
+                        Ok(WriterCmd::FileChanged {
+                            workspace_id,
+                            workspace_root,
+                            rel_path,
+                            now_ms,
+                        }) => {
+                            batch.push((workspace_id, workspace_root, rel_path, now_ms));
+                        }
+                        Ok(other) => {
+                            deferred = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
                     }
                 }
+
+                process_file_batch(conn, cas, batch);
             }
             WriterCmd::BranchChanged {
                 workspace_id,
@@ -325,10 +345,58 @@ fn actor_loop(
     }
 }
 
+fn process_file_batch(
+    conn: &mut Connection,
+    cas: &CasStore,
+    batch: Vec<(i64, PathBuf, String, i64)>,
+) {
+    let mut paused_cache: HashMap<i64, bool> = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut unique = Vec::with_capacity(batch.len());
+
+    // Keep last occurrence per (ws_id, rel_path) within this burst.
+    for item in batch.into_iter().rev() {
+        let key = (item.0, item.2.clone());
+        if seen.insert(key) {
+            unique.push(item);
+        }
+    }
+    unique.reverse();
+
+    for (ws_id, ws_root, rel_path, now_ms) in unique {
+        let paused = *paused_cache
+            .entry(ws_id)
+            .or_insert_with(|| is_workspace_paused(conn, ws_id));
+        if paused {
+            continue;
+        }
+        match capture_file_revision(
+            conn,
+            cas,
+            ws_id,
+            &ws_root,
+            None,
+            "daemon",
+            None,
+            &rel_path,
+            None,
+            now_ms,
+        ) {
+            Ok(Some(rev)) => {
+                debug!(ws = ws_id, rel = %rel_path, seq = rev.seq, "daemon captured file revision");
+            }
+            Ok(None) => {}
+            Err(e) => {
+                warn!(ws = ws_id, rel = %rel_path, err = %e, "daemon file capture failed");
+            }
+        }
+    }
+}
+
 fn is_workspace_paused(conn: &Connection, workspace_id: i64) -> bool {
     conn.query_row(
         "SELECT paused FROM workspaces WHERE id = ?1",
-        rusqlite::params![workspace_id],
+        params![workspace_id],
         |r| r.get::<_, i64>(0),
     )
     .map(|v| v != 0)
@@ -366,6 +434,35 @@ fn handle_shell_cmd_end(
     let ts_end = ended_at.unwrap_or(now_ms);
     let dur = duration_ms.unwrap_or(0).max(0);
     let ts_start = started_at.unwrap_or_else(|| ts_end.saturating_sub(dur));
+
+    // Server-side duplicate suppression (safety net for wrapped commands + prompt hook).
+    let cmd_redacted = SecretRedactor::global().redact(command).text;
+    let dup: Option<(String, Option<i64>, Option<String>)> = conn
+        .query_row(
+            "SELECT command_redacted, ended_at, output_excerpt
+             FROM command_runs
+             WHERE workspace_id = ?1
+               AND source = 'powershell'
+               AND COALESCE(shell_session_id, '') = COALESCE(?2, '')
+             ORDER BY id DESC LIMIT 1",
+            params![ws.id, shell_session_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some((prev_cmd, prev_end, prev_excerpt)) = dup {
+        let within_window = prev_end
+            .map(|pe| (ts_end - pe).abs() <= 2000)
+            .unwrap_or(false);
+        let incoming_empty = output.unwrap_or("").trim().is_empty();
+        let prev_has_output = prev_excerpt.is_some_and(|s| !s.trim().is_empty());
+        if within_window
+            && prev_cmd == cmd_redacted
+            && (incoming_empty || !prev_has_output)
+        {
+            return Ok(false);
+        }
+    }
 
     let session_id = upsert_session(
         conn,

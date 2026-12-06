@@ -64,6 +64,19 @@ async fn main() {
         }
     });
 
+    #[cfg(windows)]
+    if std::env::var_os("CW_ALLOW_ELEVATED_DAEMON").is_none()
+        && cw_daemon::security::is_process_elevated().unwrap_or(false)
+    {
+        error!(
+            "refusing to start chronoweave-daemon under an elevated Administrator token; run from a normal user session or set CW_ALLOW_ELEVATED_DAEMON=1"
+        );
+        eprintln!(
+            "error: chronoweave-daemon refuses to run elevated (would lock out normal user shells). Start from a standard terminal or set CW_ALLOW_ELEVATED_DAEMON=1."
+        );
+        std::process::exit(1);
+    }
+
     info!(data_dir = %resolved_data_dir.display(), "starting chronoweave-daemon");
     match run_daemon_with_shutdown(resolved_data_dir, cfg, shutdown_tx, shutdown_rx).await {
         Ok(()) => {}

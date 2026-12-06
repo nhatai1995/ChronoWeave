@@ -9,9 +9,9 @@ use windows_sys::Win32::Security::Authorization::{
     SE_FILE_OBJECT, SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    GetTokenInformation, TokenAppContainerSid, TokenUser, DACL_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_APPCONTAINER_INFORMATION, TOKEN_QUERY,
-    TOKEN_USER,
+    GetTokenInformation, TokenAppContainerSid, TokenElevation, TokenUser, DACL_SECURITY_INFORMATION,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+    TOKEN_APPCONTAINER_INFORMATION, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -116,8 +116,43 @@ unsafe fn sid_to_string(psid: windows_sys::Win32::Security::PSID) -> io::Result<
     Ok(sid)
 }
 
-/// Owned Windows `SECURITY_DESCRIPTOR` + `SECURITY_ATTRIBUTES` restricting access
-/// exclusively to the current user SID (`D:P(A;;GA;;;<USER_SID>)`).
+/// Returns `true` when the current process runs with an elevated (Administrator) UAC token.
+pub fn is_process_elevated() -> io::Result<bool> {
+    let mut token: HANDLE = ptr::null_mut();
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    struct TokenGuard(HANDLE);
+    impl Drop for TokenGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+    let _guard = TokenGuard(token);
+
+    let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut ret_len = 0u32;
+    let ok2 = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elev as *mut TOKEN_ELEVATION).cast::<c_void>(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+    };
+    if ok2 == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(elev.TokenIsElevated != 0)
+}
+
+/// Owned Windows `SECURITY_DESCRIPTOR` + `SECURITY_ATTRIBUTES` restricting owner and access
+/// exclusively to the current user SID (`O:<SID>D:P(A;;GA;;;<USER_SID>)`).
 pub struct UserOnlySecurityDescriptor {
     sd_ptr: PSECURITY_DESCRIPTOR,
     attrs: SECURITY_ATTRIBUTES,
@@ -129,8 +164,8 @@ impl UserOnlySecurityDescriptor {
     pub fn new() -> io::Result<Self> {
         let (sid, ac_sid) = current_user_and_appcontainer_sids()?;
         let sddl = match ac_sid {
-            Some(ac) => format!("D:P(A;;GA;;;{sid})(A;;GA;;;{ac})"),
-            None => format!("D:P(A;;GA;;;{sid})"),
+            Some(ac) => format!("O:{sid}D:P(A;;GA;;;{sid})(A;;GA;;;{ac})"),
+            None => format!("O:{sid}D:P(A;;GA;;;{sid})"),
         };
         let wide = to_wide_null(&sddl);
         let mut sd_ptr: PSECURITY_DESCRIPTOR = ptr::null_mut();
@@ -179,11 +214,12 @@ pub fn query_pipe_sddl_for_path(pipe_path: &str) -> io::Result<String> {
     let wide_path = to_wide_null(pipe_path);
     let mut sd_ptr: PSECURITY_DESCRIPTOR = ptr::null_mut();
 
+    let info_flags = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
     let mut status = unsafe {
         GetNamedSecurityInfoW(
             wide_path.as_ptr(),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
+            info_flags,
             ptr::null_mut(),
             ptr::null_mut(),
             ptr::null_mut(),
@@ -196,7 +232,7 @@ pub fn query_pipe_sddl_for_path(pipe_path: &str) -> io::Result<String> {
             GetNamedSecurityInfoW(
                 wide_path.as_ptr(),
                 SE_KERNEL_OBJECT,
-                DACL_SECURITY_INFORMATION,
+                info_flags,
                 ptr::null_mut(),
                 ptr::null_mut(),
                 ptr::null_mut(),
@@ -226,7 +262,7 @@ pub fn query_pipe_sddl_for_path(pipe_path: &str) -> io::Result<String> {
         ConvertSecurityDescriptorToStringSecurityDescriptorW(
             sd_ptr,
             SDDL_REVISION_1,
-            DACL_SECURITY_INFORMATION,
+            info_flags,
             &mut sddl_ptr,
             ptr::null_mut(),
         )

@@ -7,15 +7,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cw_core::ipc::{pipe_full_path, DaemonRequest, DaemonResponse};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tokio::time::timeout;
-use tracing::{debug, warn};
+use tracing::warn;
 
 use crate::watcher::WatcherManager;
 use crate::writer::WriterHandle;
 
-const MAX_PIPE_LINE_BYTES: usize = 64 * 1024;
+const MAX_PIPE_LINE_BYTES: usize = 256 * 1024;
 const PIPE_READ_TIMEOUT_SECS: u64 = 2;
+const MAX_CONCURRENT_PIPE_CLIENTS: usize = 32;
 
 #[derive(Clone)]
 pub struct PipeContext {
@@ -27,35 +28,70 @@ pub struct PipeContext {
 }
 
 #[cfg(windows)]
-pub async fn serve_pipe(
-    ctx: PipeContext,
-    mut shutdown_rx: watch::Receiver<bool>,
-) -> io::Result<()> {
-    use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
+pub struct BoundPipeListener {
+    pipe_path: String,
+    initial_server: tokio::net::windows::named_pipe::NamedPipeServer,
+}
+
+#[cfg(not(windows))]
+pub struct BoundPipeListener {
+    pipe_path: String,
+    listener: tokio::net::UnixListener,
+}
+
+#[cfg(windows)]
+fn create_pipe_instance(
+    pipe_path: &str,
+    first: bool,
+) -> io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
 
     use crate::security::UserOnlySecurityDescriptor;
 
-    let create_instance = |first: bool| -> io::Result<NamedPipeServer> {
-        let mut sd = UserOnlySecurityDescriptor::new()?;
-        let mut opts = ServerOptions::new();
-        opts.first_pipe_instance(first)
-            .reject_remote_clients(true)
-            .pipe_mode(PipeMode::Byte)
-            .in_buffer_size(65_536)
-            .out_buffer_size(16_384);
-        unsafe { opts.create_with_security_attributes_raw(&ctx.pipe_path, sd.as_security_attributes_mut_ptr()) }
-    };
+    let mut sd = UserOnlySecurityDescriptor::new()?;
+    let mut opts = ServerOptions::new();
+    opts.first_pipe_instance(first)
+        .reject_remote_clients(true)
+        .pipe_mode(PipeMode::Byte)
+        .in_buffer_size(256 * 1024)
+        .out_buffer_size(16_384);
+    unsafe { opts.create_with_security_attributes_raw(pipe_path, sd.as_security_attributes_mut_ptr()) }
+}
 
-    let mut server = match create_instance(true) {
-        Ok(s) => s,
+/// Binds the singleton IPC listener BEFORE database init or watcher startup.
+#[cfg(windows)]
+pub fn bind_pipe_listener(pipe_path: &str) -> io::Result<BoundPipeListener> {
+    match create_pipe_instance(pipe_path, true) {
+        Ok(initial_server) => Ok(BoundPipeListener {
+            pipe_path: pipe_path.to_string(),
+            initial_server,
+        }),
         Err(e) if is_pipe_already_running(&e) => {
-            return Err(io::Error::new(
+            if e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(5) {
+                warn!(
+                    pipe = %pipe_path,
+                    err = %e,
+                    "named pipe singleton bind returned ACCESS_DENIED (existing daemon or squatted pipe holds the endpoint)"
+                );
+            }
+            Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                format!("daemon pipe already active at {}: {e}", ctx.pipe_path),
-            ));
+                format!("daemon pipe already active at {pipe_path}: {e}"),
+            ))
         }
-        Err(e) => return Err(e),
-    };
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(windows)]
+pub async fn serve_pipe(
+    bound: BoundPipeListener,
+    ctx: PipeContext,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PIPE_CLIENTS));
+    let mut server = bound.initial_server;
+    let mut standby = create_pipe_instance(&bound.pipe_path, false).ok();
 
     loop {
         tokio::select! {
@@ -67,15 +103,28 @@ pub async fn serve_pipe(
                 match conn_res {
                     Ok(()) => {
                         let connected = server;
-                        match create_instance(false) {
-                            Ok(next) => server = next,
-                            Err(e) => {
-                                warn!(err = %e, "failed creating next named pipe instance");
-                                break;
-                            }
+                        server = match standby.take() {
+                            Some(next) => next,
+                            None => match create_next_instance_with_retry(&bound.pipe_path, &mut shutdown_rx).await {
+                                Some(next) => next,
+                                None => break,
+                            },
+                        };
+                        if standby.is_none() {
+                            standby = create_pipe_instance(&bound.pipe_path, false).ok();
                         }
+
+                        let permit = tokio::select! {
+                            biased;
+                            _ = shutdown_rx.changed() => break,
+                            res = sem.clone().acquire_owned() => match res {
+                                Ok(p) => p,
+                                Err(_) => break,
+                            }
+                        };
                         let c = ctx.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             handle_stream(connected, c).await;
                         });
                     }
@@ -92,6 +141,33 @@ pub async fn serve_pipe(
 }
 
 #[cfg(windows)]
+async fn create_next_instance_with_retry(
+    pipe_path: &str,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Option<tokio::net::windows::named_pipe::NamedPipeServer> {
+    let mut backoff_ms = 25u64;
+    loop {
+        match create_pipe_instance(pipe_path, false) {
+            Ok(next) => return Some(next),
+            Err(e) => {
+                warn!(
+                    pipe = %pipe_path,
+                    backoff_ms,
+                    err = %e,
+                    "failed creating next named pipe instance; retrying"
+                );
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => return None,
+                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                }
+                backoff_ms = (backoff_ms * 2).min(500);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 fn is_pipe_already_running(err: &io::Error) -> bool {
     matches!(
         err.kind(),
@@ -100,29 +176,47 @@ fn is_pipe_already_running(err: &io::Error) -> bool {
 }
 
 #[cfg(not(windows))]
-pub async fn serve_pipe(
-    ctx: PipeContext,
-    mut shutdown_rx: watch::Receiver<bool>,
-) -> io::Result<()> {
+pub fn bind_pipe_listener(pipe_path: &str) -> io::Result<BoundPipeListener> {
     use tokio::net::UnixListener;
 
-    let sock_path = PathBuf::from(&ctx.pipe_path);
+    let sock_path = PathBuf::from(pipe_path);
     if sock_path.exists() {
         let _ = std::fs::remove_file(&sock_path);
     }
     let listener = UnixListener::bind(&sock_path)?;
+    Ok(BoundPipeListener {
+        pipe_path: pipe_path.to_string(),
+        listener,
+    })
+}
 
+#[cfg(not(windows))]
+pub async fn serve_pipe(
+    bound: BoundPipeListener,
+    ctx: PipeContext,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PIPE_CLIENTS));
     loop {
         tokio::select! {
             biased;
             _ = shutdown_rx.changed() => {
                 break;
             }
-            res = listener.accept() => {
+            res = bound.listener.accept() => {
                 match res {
                     Ok((stream, _)) => {
+                        let permit = tokio::select! {
+                            biased;
+                            _ = shutdown_rx.changed() => break,
+                            res = sem.clone().acquire_owned() => match res {
+                                Ok(p) => p,
+                                Err(_) => break,
+                            }
+                        };
                         let c = ctx.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             handle_stream(stream, c).await;
                         });
                     }
@@ -133,7 +227,7 @@ pub async fn serve_pipe(
             }
         }
     }
-    let _ = std::fs::remove_file(&sock_path);
+    let _ = std::fs::remove_file(&bound.pipe_path);
     Ok(())
 }
 
@@ -148,7 +242,7 @@ where
     let (reader_half, mut writer_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(tokio::io::AsyncReadExt::take(
         reader_half,
-        MAX_PIPE_LINE_BYTES as u64,
+        (MAX_PIPE_LINE_BYTES + 1) as u64,
     ));
 
     let mut line = String::new();
@@ -159,9 +253,19 @@ where
     .await
     {
         Ok(Ok(0)) | Err(_) => return,
+        Ok(Ok(n)) if n > MAX_PIPE_LINE_BYTES || (n == MAX_PIPE_LINE_BYTES && !line.ends_with('\n')) => {
+            warn!(bytes = n, limit = MAX_PIPE_LINE_BYTES, "pipe request exceeded max payload size");
+            let resp = make_resp(false, "payload exceeds 256 KiB limit", None, Some(ctx.started_at.elapsed().as_secs()));
+            if let Ok(mut out) = serde_json::to_string(&resp) {
+                out.push('\n');
+                let _ = writer_half.write_all(out.as_bytes()).await;
+                let _ = writer_half.flush().await;
+            }
+            return;
+        }
         Ok(Ok(_)) => {}
         Ok(Err(e)) => {
-            debug!(err = %e, "pipe client read error");
+            warn!(err = %e, "pipe client read error");
             return;
         }
     }
@@ -173,13 +277,15 @@ where
 
     let resp = match serde_json::from_str::<DaemonRequest>(trimmed) {
         Ok(req) => dispatch_request(req, &ctx).await,
-        Err(e) => DaemonResponse {
-            ok: false,
-            message: format!("invalid request JSON: {e}"),
-            pid: Some(std::process::id()),
-            watched_workspaces: None,
-            uptime_secs: Some(ctx.started_at.elapsed().as_secs()),
-        },
+        Err(e) => {
+            warn!(err = %e, "rejected invalid JSON request on daemon pipe");
+            make_resp(
+                false,
+                format!("invalid request JSON: {e}"),
+                None,
+                Some(ctx.started_at.elapsed().as_secs()),
+            )
+        }
     };
 
     if let Ok(mut out) = serde_json::to_string(&resp) {
@@ -189,38 +295,35 @@ where
     }
 }
 
+fn make_resp(
+    ok: bool,
+    message: impl Into<String>,
+    watched_workspaces: Option<usize>,
+    uptime_secs: Option<u64>,
+) -> DaemonResponse {
+    DaemonResponse {
+        ok,
+        message: message.into(),
+        pid: Some(std::process::id()),
+        watched_workspaces,
+        uptime_secs,
+        version: Some(env!("CARGO_PKG_VERSION").to_string()),
+    }
+}
+
 async fn dispatch_request(req: DaemonRequest, ctx: &PipeContext) -> DaemonResponse {
-    let pid = Some(std::process::id());
     let uptime_secs = Some(ctx.started_at.elapsed().as_secs());
     let watched = || ctx.watcher.lock().ok().map(|w| w.watched_count());
 
     match req {
-        DaemonRequest::Ping => DaemonResponse {
-            ok: true,
-            message: "pong".to_string(),
-            pid,
-            watched_workspaces: watched(),
-            uptime_secs,
-        },
-        DaemonRequest::Status => DaemonResponse {
-            ok: true,
-            message: "running".to_string(),
-            pid,
-            watched_workspaces: watched(),
-            uptime_secs,
-        },
+        DaemonRequest::Ping => make_resp(true, "pong", watched(), uptime_secs),
+        DaemonRequest::Status => make_resp(true, "running", watched(), uptime_secs),
         DaemonRequest::Flush { workspace } => {
             if let Ok(mut w) = ctx.watcher.lock() {
                 w.force_flush(workspace.as_deref(), &ctx.writer);
             }
             ctx.writer.flush_barrier().await;
-            DaemonResponse {
-                ok: true,
-                message: "flushed".to_string(),
-                pid,
-                watched_workspaces: watched(),
-                uptime_secs,
-            }
+            make_resp(true, "flushed", watched(), uptime_secs)
         }
         DaemonRequest::Reconcile { workspace } => {
             let ws_match = ctx
@@ -229,38 +332,25 @@ async fn dispatch_request(req: DaemonRequest, ctx: &PipeContext) -> DaemonRespon
                 .ok()
                 .and_then(|w| w.workspace_id_for_path(Path::new(&workspace)));
             let Some((ws_id, ws_root)) = ws_match else {
-                return DaemonResponse {
-                    ok: false,
-                    message: format!("workspace not watched: {workspace}"),
-                    pid,
-                    watched_workspaces: watched(),
+                return make_resp(
+                    false,
+                    format!("workspace not watched: {workspace}"),
+                    watched(),
                     uptime_secs,
-                };
+                );
             };
             let now_ms = current_epoch_ms();
             match ctx.writer.reconcile_workspace(ws_id, ws_root, now_ms).await {
-                Ok(n) => DaemonResponse {
-                    ok: true,
-                    message: format!("reconciled {n} offline changes"),
-                    pid,
-                    watched_workspaces: watched(),
-                    uptime_secs,
-                },
-                Err(e) => DaemonResponse {
-                    ok: false,
-                    message: e,
-                    pid,
-                    watched_workspaces: watched(),
-                    uptime_secs,
-                },
+                Ok(n) => make_resp(true, format!("reconciled {n} offline changes"), watched(), uptime_secs),
+                Err(e) => make_resp(false, e, watched(), uptime_secs),
             }
         }
         DaemonRequest::RunGc => {
             let now_ms = current_epoch_ms();
             match ctx.writer.run_gc(now_ms).await {
-                Ok(rep) => DaemonResponse {
-                    ok: true,
-                    message: format!(
+                Ok(rep) => make_resp(
+                    true,
+                    format!(
                         "gc complete: expired_rev={}, expired_cmd={}, quota_evicted={}, blobs_deleted={}, bytes_after={}",
                         rep.expired_revisions,
                         rep.expired_commands,
@@ -268,17 +358,10 @@ async fn dispatch_request(req: DaemonRequest, ctx: &PipeContext) -> DaemonRespon
                         rep.deleted_blobs,
                         rep.total_bytes_after
                     ),
-                    pid,
-                    watched_workspaces: watched(),
+                    watched(),
                     uptime_secs,
-                },
-                Err(e) => DaemonResponse {
-                    ok: false,
-                    message: e,
-                    pid,
-                    watched_workspaces: watched(),
-                    uptime_secs,
-                },
+                ),
+                Err(e) => make_resp(false, e, watched(), uptime_secs),
             }
         }
         DaemonRequest::ShellCmdStart {
@@ -289,13 +372,7 @@ async fn dispatch_request(req: DaemonRequest, ctx: &PipeContext) -> DaemonRespon
             if let Ok(mut w) = ctx.watcher.lock() {
                 w.mark_cmd_start(&cwd, shell_session_id.as_deref());
             }
-            DaemonResponse {
-                ok: true,
-                message: "started".to_string(),
-                pid,
-                watched_workspaces: watched(),
-                uptime_secs,
-            }
+            make_resp(true, "started", watched(), uptime_secs)
         }
         DaemonRequest::ShellCmdEnd {
             cwd,
@@ -329,24 +406,13 @@ async fn dispatch_request(req: DaemonRequest, ctx: &PipeContext) -> DaemonRespon
                 )
                 .await
             {
-                Ok(recorded) => DaemonResponse {
-                    ok: true,
-                    message: if recorded {
-                        "recorded".to_string()
-                    } else {
-                        "ignored".to_string()
-                    },
-                    pid,
-                    watched_workspaces: watched(),
+                Ok(recorded) => make_resp(
+                    true,
+                    if recorded { "recorded" } else { "ignored" },
+                    watched(),
                     uptime_secs,
-                },
-                Err(e) => DaemonResponse {
-                    ok: false,
-                    message: e,
-                    pid,
-                    watched_workspaces: watched(),
-                    uptime_secs,
-                },
+                ),
+                Err(e) => make_resp(false, e, watched(), uptime_secs),
             }
         }
         DaemonRequest::Stop => {
@@ -355,13 +421,7 @@ async fn dispatch_request(req: DaemonRequest, ctx: &PipeContext) -> DaemonRespon
             }
             ctx.writer.flush_barrier().await;
             let _ = ctx.shutdown_tx.send(true);
-            DaemonResponse {
-                ok: true,
-                message: "stopping".to_string(),
-                pid,
-                watched_workspaces: watched(),
-                uptime_secs,
-            }
+            make_resp(true, "stopping", watched(), uptime_secs)
         }
     }
 }

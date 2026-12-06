@@ -78,6 +78,19 @@ fn path_debouncer_coalesces_and_flushes() {
     let flushed = debouncer.flush();
     assert_eq!(flushed, vec![std::path::PathBuf::from("src/b.rs")]);
     assert!(debouncer.is_empty());
+
+    // Max-wait check: continuously updated path still drains once max_wait elapses.
+    let mut bounded = PathDebouncer::with_max_wait(
+        Duration::from_millis(200),
+        Duration::from_millis(500),
+    );
+    bounded.push("src/hot.log", t0);
+    bounded.push("src/hot.log", t0 + Duration::from_millis(150));
+    bounded.push("src/hot.log", t0 + Duration::from_millis(300));
+    bounded.push("src/hot.log", t0 + Duration::from_millis(450));
+    assert!(bounded.drain_ready(t0 + Duration::from_millis(460)).is_empty());
+    let evicted = bounded.drain_ready(t0 + Duration::from_millis(520));
+    assert_eq!(evicted, vec![std::path::PathBuf::from("src/hot.log")]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -139,8 +152,8 @@ async fn live_daemon_sddl_singleton_watcher_cmd_reconcile_and_stop() {
         let endpoint = pipe_full_path(data.path());
         let sddl = cw_daemon::security::query_pipe_sddl_for_path(&endpoint).unwrap();
         assert!(
-            sddl.contains(&sid),
-            "expected pipe SDDL `{sddl}` to restrict DACL to current user SID `{sid}`"
+            sddl.contains(&format!("O:{sid}")) && sddl.contains(&sid),
+            "expected pipe SDDL `{sddl}` to restrict owner & DACL to current user SID `{sid}`"
         );
         assert!(
             !sddl.contains(";WD)") && !sddl.contains(";AU)") && !sddl.contains(";BU)"),
@@ -237,7 +250,7 @@ async fn live_daemon_sddl_singleton_watcher_cmd_reconcile_and_stop() {
     let end_resp = send_pipe(
         data.path(),
         &DaemonRequest::ShellCmdEnd {
-            cwd: cwd_str,
+            cwd: cwd_str.clone(),
             command: "cargo test".to_string(),
             shell_session_id: Some("ps-test-1".to_string()),
             exit_code: Some(1),
@@ -251,6 +264,47 @@ async fn live_daemon_sddl_singleton_watcher_cmd_reconcile_and_stop() {
     .unwrap();
     assert!(end_resp.ok);
     assert_eq!(end_resp.message, "recorded");
+    assert!(end_resp.version.is_some());
+
+    // I1: duplicate empty prompt record for same shell command within 2s must be suppressed.
+    let dup_resp = send_pipe(
+        data.path(),
+        &DaemonRequest::ShellCmdEnd {
+            cwd: cwd_str.clone(),
+            command: "cargo test".to_string(),
+            shell_session_id: Some("ps-test-1".to_string()),
+            exit_code: Some(1),
+            ok: Some(false),
+            started_at: None,
+            ended_at: Some(1_780_000_010_500),
+            duration_ms: Some(400),
+            output: None,
+        },
+    )
+    .unwrap();
+    assert!(dup_resp.ok);
+    assert_eq!(dup_resp.message, "ignored");
+
+    // I6: large payload (> 64 KiB, < 256 KiB) must be accepted cleanly over pipe.
+    let large_output = "warning line\n".repeat(7000);
+    assert!(large_output.len() > 65_536);
+    let large_resp = send_pipe(
+        data.path(),
+        &DaemonRequest::ShellCmdEnd {
+            cwd: cwd_str,
+            command: "cargo clippy --all-targets".to_string(),
+            shell_session_id: Some("ps-test-1".to_string()),
+            exit_code: Some(0),
+            ok: Some(true),
+            started_at: Some(1_780_000_020_000),
+            ended_at: Some(1_780_000_020_500),
+            duration_ms: Some(500),
+            output: Some(large_output),
+        },
+    )
+    .unwrap();
+    assert!(large_resp.ok);
+    assert_eq!(large_resp.message, "recorded");
 
     {
         let conn = open_db(&db_path).unwrap();
