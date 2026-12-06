@@ -1,0 +1,10 @@
+ChronoWeave
+Copyright (c) 2026 ChronoWeave Contributors
+
+Third-Party Attributions
+------------------------
+
+1. Gitleaks (https://github.com/gitleaks/gitleaks)
+   License: MIT License
+   The default secret-detection patterns in `crates/cw-core/src/redactor.rs`
+   are adapted from common rules in `gitleaks.toml`.

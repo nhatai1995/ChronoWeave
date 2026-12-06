@@ -17,8 +17,8 @@ fn test_sqlite_wal_and_per_connection_pragmas() {
     let db_path = dir.path().join("graph.db");
 
     {
-        let conn = open_db(&db_path).expect("open_db #1");
-        init_spike_schema(&conn).expect("init_spike_schema");
+        let mut conn = open_db(&db_path).expect("open_db #1");
+        init_spike_schema(&mut conn).expect("init_spike_schema");
     }
 
     let conn2 = open_db(&db_path).expect("open_db #2");
@@ -38,7 +38,7 @@ fn test_sqlite_wal_and_per_connection_pragmas() {
     assert_eq!(journal_mode.to_lowercase(), "wal");
     assert_eq!(foreign_keys, 1);
     assert_eq!(secure_delete, 1);
-    assert_eq!(busy_timeout, 3000);
+    assert_eq!(busy_timeout, 5000);
 }
 
 #[test]
@@ -47,8 +47,8 @@ fn test_meta_seq_concurrent_begin_immediate() {
     let db_path = dir.path().join("concurrent.db");
 
     {
-        let conn = open_db(&db_path).expect("open_db init");
-        init_spike_schema(&conn).expect("init_spike_schema");
+        let mut conn = open_db(&db_path).expect("open_db init");
+        init_spike_schema(&mut conn).expect("init_spike_schema");
     }
 
     let thread_count = 4;
@@ -88,8 +88,8 @@ fn test_meta_seq_concurrent_begin_immediate() {
 fn test_fts5_trigram_short_query_special_chars_and_secure_delete() {
     let dir = tempdir().expect("tempdir");
     let db_path = dir.path().join("fts.db");
-    let conn = open_db(&db_path).expect("open_db");
-    init_spike_schema(&conn).expect("init_spike_schema");
+    let mut conn = open_db(&db_path).expect("open_db");
+    init_spike_schema(&mut conn).expect("init_spike_schema");
 
     conn.execute(
         "INSERT INTO memory_fts (workspace_id, entity_type, entity_id, content)
@@ -98,22 +98,22 @@ fn test_fts5_trigram_short_query_special_chars_and_secure_delete() {
     )
     .expect("insert memory_fts");
 
-    let hits_sub = search_memory(&conn, 1, "Capsule").expect("trigram substring");
+    let hits_sub = search_memory(&conn, 1, "Capsule", 20).expect("trigram substring");
     assert_eq!(hits_sub.len(), 1);
     assert_eq!(hits_sub[0].1, 10);
 
-    let hits_short = search_memory(&conn, 1, "db").expect("short keyword LIKE fallback");
+    let hits_short = search_memory(&conn, 1, "db", 20).expect("short keyword LIKE fallback");
     assert_eq!(hits_short.len(), 1);
 
     for special in ["foo*", "a - b", "AND OR", "\"unclosed", "%_\\"] {
-        let res = search_memory(&conn, 1, special);
+        let res = search_memory(&conn, 1, special, 20);
         assert!(res.is_ok(), "special query failed for `{special}`: {res:?}");
     }
 
-    forget_memory_entity(&conn, 1, "file_rev", 10).expect("forget_memory_entity");
+    assert!(forget_memory_entity(&conn, 1, "file_rev", 10).expect("forget_memory_entity"));
 
-    let after_forget_sub = search_memory(&conn, 1, "Capsule").expect("after forget trigram");
-    let after_forget_short = search_memory(&conn, 1, "db").expect("after forget short");
+    let after_forget_sub = search_memory(&conn, 1, "Capsule", 20).expect("after forget trigram");
+    let after_forget_short = search_memory(&conn, 1, "db", 20).expect("after forget short");
     assert!(after_forget_sub.is_empty());
     assert!(after_forget_short.is_empty());
 }
