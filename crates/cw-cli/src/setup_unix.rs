@@ -434,21 +434,21 @@ __cw_format_debug_trap() {{
     __cw_debug_trap_cmd='__cw_preexec'
   fi
 }}
+__cw_pc_trap='if [ -n "${{__cw_need_trap:-}}" ]; then __cw_need_trap=; __cw_format_debug_trap "$(trap -p DEBUG)"; [ -n "${{__cw_debug_trap_cmd:-}}" ] && trap "$__cw_debug_trap_cmd" DEBUG; __cw_debug_trap_cmd=; fi'
 if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null || true)" == "declare -a"* ]]; then
   __cw_new_pc=(__cw_precmd)
   if [ "${{#PROMPT_COMMAND[@]}}" -gt 0 ]; then
     for __cw_item in "${{PROMPT_COMMAND[@]}}"; do
       case "$__cw_item" in
-        __cw_precmd|__cw_prompt_done|"") continue ;;
+        __cw_precmd|__cw_prompt_done|"$__cw_pc_trap"|"") continue ;;
       esac
       __cw_new_pc+=("$__cw_item")
     done
   fi
-  __cw_new_pc+=(__cw_prompt_done)
+  __cw_new_pc+=("$__cw_pc_trap" __cw_prompt_done)
   PROMPT_COMMAND=("${{__cw_new_pc[@]}}")
   unset __cw_new_pc __cw_item
 else
-  __cw_pc_trap='if [ -n "${{__cw_need_trap:-}}" ]; then __cw_need_trap=; __cw_format_debug_trap "$(trap -p DEBUG)"; [ -n "${{__cw_debug_trap_cmd:-}}" ] && trap "$__cw_debug_trap_cmd" DEBUG; __cw_debug_trap_cmd=; fi'
   __cw_pc_clean="${{PROMPT_COMMAND:-}}"
   __cw_pc_clean="${{__cw_pc_clean//;${{__cw_pc_trap}}/}}"
   __cw_pc_clean="${{__cw_pc_clean//${{__cw_pc_trap}}/}}"
@@ -463,14 +463,10 @@ else
   else
     PROMPT_COMMAND="__cw_precmd;${{__cw_pc_trap}};__cw_prompt_done"
   fi
-  unset __cw_pc_clean __cw_pc_trap
+  unset __cw_pc_clean
 fi
+unset __cw_pc_trap
 __cw_need_trap=1
-__cw_format_debug_trap "$(trap -p DEBUG)"
-if [ -n "${{__cw_debug_trap_cmd:-}}" ]; then
-  trap "$__cw_debug_trap_cmd" DEBUG
-  __cw_debug_trap_cmd=
-fi
 {PS_MARKER_END}
 "##
             )
