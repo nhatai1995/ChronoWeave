@@ -791,7 +791,7 @@ mod unix_shell_tests {
             .find(|l| l.starts_with("PC_LINE="))
             .unwrap_or("");
         assert_eq!(
-            pc_line.matches("__cw_need_trap").count(),
+            pc_line.matches("__cw_format_debug_trap").count(),
             1,
             "N1: PROMPT_COMMAND grew after 3x re-source: {pc_line}\nstderr={stderr}"
         );
