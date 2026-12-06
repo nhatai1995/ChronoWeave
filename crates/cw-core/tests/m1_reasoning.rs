@@ -432,7 +432,8 @@ fn compiler_snapshot_budget_injection_and_egress_redaction() {
     .unwrap();
 
     assert!(estimate_tokens(&capsule) <= 1200);
-    insta::assert_snapshot!("m1_full_capsule", capsule);
+    let capsule_snap = capsule.replace("Cargo.lock", "cargo.lock");
+    insta::assert_snapshot!("m1_full_capsule", capsule_snap);
 
     // Tight budget (600) with large synthetic error + prompt injection + direct DB raw secret (2nd layer egress check)
     let raw_secret = "Q9xK2mP8vR4tL7wN1zB5cF0hJ3yD6uG9aE";

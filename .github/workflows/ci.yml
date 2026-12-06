@@ -37,7 +37,7 @@ jobs:
       - name: Run workspace tests
         env:
           CW_ALLOW_ELEVATED_DAEMON: "1"
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
       - name: Build release binaries
         run: cargo build --release --workspace
