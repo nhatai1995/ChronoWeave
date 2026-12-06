@@ -8,11 +8,13 @@ license.workspace = true
 blake3 = "1"
 dirs = "6"
 dunce = "1"
+getrandom = "0.4"
 regex = "1"
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 similar = "2"
 toml = "0.8"
+unicode-normalization = "0.1"
 zstd = "0.13"
 
 [dev-dependencies]

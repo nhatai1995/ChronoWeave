@@ -11,7 +11,10 @@ use crate::db::{
     NewFileRevision, RecordedRevision,
 };
 use crate::extractor::{extract_errors, extract_mentioned_paths, format_extracted_errors};
-use crate::git::{head_tail_excerpt, is_cwignored, read_cwignore, read_head_baseline_filtered, strip_ansi};
+use crate::git::{
+    head_tail_excerpt, is_cwignored, read_cwignore, read_head_baseline_filtered,
+    resolve_safe_workspace_rel_path, strip_ansi,
+};
 use crate::redactor::SecretRedactor;
 
 const FIFTEEN_MIN_MS: i64 = 15 * 60 * 1000;
@@ -162,12 +165,17 @@ pub fn upsert_session(
 }
 
 /// Normalizes a redacted command into a deterministic fingerprint for `FIXED_BY` matching
-/// while keeping distinct test filter arguments separate.
+/// while stripping leading `VAR=val` env prefixes, display flags, and trailing pipe stages (`| ...`).
 pub fn normalize_command_fingerprint(command_redacted: &str) -> String {
-    let tokens: Vec<&str> = command_redacted.split_whitespace().collect();
+    let before_pipe = split_before_unquoted_pipe(command_redacted);
+    let tokens: Vec<&str> = before_pipe.split_whitespace().collect();
     let mut cleaned: Vec<String> = Vec::with_capacity(tokens.len());
 
     let mut i = 0;
+    while i < tokens.len() && cleaned.is_empty() && is_env_assignment_token(tokens[i]) {
+        i += 1;
+    }
+
     while i < tokens.len() {
         let tok = tokens[i];
         if matches!(tok, "2>&1" | "1>&2" | ">/dev/null" | "2>/dev/null") {
@@ -207,11 +215,59 @@ pub fn normalize_command_fingerprint(command_redacted: &str) -> String {
     cleaned.join(" ")
 }
 
+fn split_before_unquoted_pipe(cmd: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let bytes = cmd.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'|' if !in_single && !in_double => {
+                if bytes.get(i + 1) != Some(&b'|') {
+                    return &cmd[..i];
+                }
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    cmd
+}
+
+fn is_env_assignment_token(tok: &str) -> bool {
+    let Some((key, _)) = tok.split_once('=') else {
+        return false;
+    };
+    !key.is_empty()
+        && key
+            .bytes()
+            .enumerate()
+            .all(|(idx, b)| {
+                if idx == 0 {
+                    b.is_ascii_alphabetic() || b == b'_'
+                } else {
+                    b.is_ascii_alphanumeric() || b == b'_'
+                }
+            })
+}
+
 /// Records a command execution, extracts errors, builds causal links (`PRODUCED_BY`, `EDITED_BEFORE`,
 /// `MENTIONED_IN_OUTPUT`, `FIXED_BY` / `resolved_flaky`), and indexes in `memory_fts`.
 pub fn record_command_run(
     conn: &mut Connection,
     run: &NewCommandRun<'_>,
+) -> rusqlite::Result<RecordedCommand> {
+    record_command_run_with_status(conn, run, None)
+}
+
+/// Records a command execution with an optional explicit status override (e.g. `"interrupted"`).
+pub fn record_command_run_with_status(
+    conn: &mut Connection,
+    run: &NewCommandRun<'_>,
+    status_override: Option<&str>,
 ) -> rusqlite::Result<RecordedCommand> {
     let redactor = SecretRedactor::global();
     let command_redacted = redactor.redact(run.command_raw).text;
@@ -224,9 +280,12 @@ pub fn record_command_run(
     let errors = extract_errors(&command_redacted, &output_excerpt);
     let extracted_errors = format_extracted_errors(&errors, 2000).map(|s| redactor.redact(&s).text);
 
-    let status = match run.exit_code {
-        Some(0) | None => "ok",
-        Some(_) => "failed",
+    let status = match status_override {
+        Some(s) => s,
+        None => match run.exit_code {
+            Some(0) | None => "ok",
+            Some(_) => "failed",
+        },
     }
     .to_string();
     let effective_ended_at = run.ended_at.unwrap_or(run.started_at + run.duration_ms);
@@ -255,7 +314,14 @@ pub fn record_command_run(
             params![run.workspace_id, cmd_id, fts_text],
         )?;
 
-        link_produced_by(tx, run.workspace_id, cmd_id, run.started_at, effective_ended_at)?;
+        link_produced_by(
+            tx,
+            run.workspace_id,
+            run.session_id,
+            cmd_id,
+            run.started_at,
+            effective_ended_at,
+        )?;
         link_edited_before(
             tx,
             run.workspace_id,
@@ -279,18 +345,19 @@ pub fn record_command_run(
             &mention_text,
         )?;
 
-        let (fixed_command_ids, marked_flaky_id) = if run.exit_code == Some(0) {
-            resolve_prior_failures(
-                tx,
-                run.workspace_id,
-                cmd_id,
-                seq,
-                &command_fingerprint,
-                effective_ended_at,
-            )?
-        } else {
-            (Vec::new(), None)
-        };
+        let (fixed_command_ids, marked_flaky_id) =
+            if status_override.is_none() && run.exit_code == Some(0) {
+                resolve_prior_failures(
+                    tx,
+                    run.workspace_id,
+                    cmd_id,
+                    seq,
+                    &command_fingerprint,
+                    effective_ended_at,
+                )?
+            } else {
+                (Vec::new(), None)
+            };
 
         Ok::<_, rusqlite::Error>((cmd_id, seq, fixed_command_ids, marked_flaky_id))
     })?;
@@ -349,6 +416,7 @@ fn insert_command_row(
 fn link_produced_by(
     tx: &Transaction<'_>,
     workspace_id: i64,
+    session_id: Option<i64>,
     cmd_id: i64,
     started_at: i64,
     ended_at: i64,
@@ -357,13 +425,14 @@ fn link_produced_by(
         let mut stmt = tx.prepare(
             "SELECT id FROM file_revisions
              WHERE workspace_id = ?1 AND created_at >= ?2 AND created_at <= ?3
+               AND (?4 IS NULL OR session_id = ?4 OR session_id IS NULL)
                AND id NOT IN (
                    SELECT source_id FROM causal_links
                    WHERE workspace_id = ?1 AND source_type = 'file_rev' AND relation = 'PRODUCED_BY'
                )",
         )?;
         let rows = stmt
-            .query_map(params![workspace_id, started_at, ended_at], |r| r.get(0))?
+            .query_map(params![workspace_id, started_at, ended_at, session_id], |r| r.get(0))?
             .collect::<Result<Vec<_>, _>>()?;
         rows
     };
@@ -503,6 +572,23 @@ fn link_mentioned_in_output(
     Ok(())
 }
 
+fn allow_broader_prefix_resolution(command_fingerprint: &str) -> bool {
+    let tokens: Vec<&str> = command_fingerprint.split_whitespace().collect();
+    tokens.len() >= 2
+        || matches!(
+            tokens.first().copied(),
+            Some("pytest" | "jest" | "vitest" | "ctest")
+        )
+}
+
+fn prefix_like_pattern(command_fingerprint: &str) -> String {
+    let escaped = command_fingerprint
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("{escaped} %")
+}
+
 fn resolve_prior_failures(
     tx: &Transaction<'_>,
     workspace_id: i64,
@@ -511,13 +597,21 @@ fn resolve_prior_failures(
     command_fingerprint: &str,
     ended_at: i64,
 ) -> rusqlite::Result<(Vec<i64>, Option<i64>)> {
+    let match_prefix = allow_broader_prefix_resolution(command_fingerprint);
+    let like_pat = if match_prefix {
+        prefix_like_pattern(command_fingerprint)
+    } else {
+        String::new()
+    };
+
     let prev_fail: Option<(i64, i64)> = tx
         .query_row(
             "SELECT id, seq FROM command_runs
-             WHERE workspace_id = ?1 AND command_fingerprint = ?2
-               AND id != ?3 AND status = 'failed'
+             WHERE workspace_id = ?1
+               AND (command_fingerprint = ?2 OR (?3 != '' AND command_fingerprint LIKE ?3 ESCAPE '\\'))
+               AND id != ?4 AND status = 'failed'
              ORDER BY id DESC LIMIT 1",
-            params![workspace_id, command_fingerprint, cmd_id],
+            params![workspace_id, command_fingerprint, &like_pat, cmd_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -554,11 +648,12 @@ fn resolve_prior_failures(
     let failed_ids: Vec<i64> = {
         let mut stmt = tx.prepare(
             "SELECT id FROM command_runs
-             WHERE workspace_id = ?1 AND command_fingerprint = ?2
-               AND id != ?3 AND status = 'failed'",
+             WHERE workspace_id = ?1
+               AND (command_fingerprint = ?2 OR (?3 != '' AND command_fingerprint LIKE ?3 ESCAPE '\\'))
+               AND id != ?4 AND status = 'failed'",
         )?;
         let rows = stmt
-            .query_map(params![workspace_id, command_fingerprint, cmd_id], |r| {
+            .query_map(params![workspace_id, command_fingerprint, &like_pat, cmd_id], |r| {
                 r.get(0)
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -567,9 +662,10 @@ fn resolve_prior_failures(
 
     tx.execute(
         "UPDATE command_runs SET status = 'resolved'
-         WHERE workspace_id = ?1 AND command_fingerprint = ?2
-           AND id != ?3 AND status = 'failed'",
-        params![workspace_id, command_fingerprint, cmd_id],
+         WHERE workspace_id = ?1
+           AND (command_fingerprint = ?2 OR (?3 != '' AND command_fingerprint LIKE ?3 ESCAPE '\\'))
+           AND id != ?4 AND status = 'failed'",
+        params![workspace_id, command_fingerprint, &like_pat, cmd_id],
     )?;
 
     for &fid in &failed_ids {
@@ -648,8 +744,10 @@ pub fn capture_file_revision(
     prev_hash_override: Option<String>,
     now_ms: i64,
 ) -> io::Result<Option<RecordedRevision>> {
-    let norm_path = normalize_rel_path(rel_path);
-    if norm_path.is_empty() || is_sensitive_path(&norm_path) || is_ignored_dir_path(&norm_path) {
+    let Some(norm_path) = resolve_safe_workspace_rel_path(workspace_root, rel_path) else {
+        return Ok(None);
+    };
+    if is_sensitive_path(&norm_path) || is_ignored_dir_path(&norm_path) {
         return Ok(None);
     }
     let cwignore = read_cwignore(workspace_root);

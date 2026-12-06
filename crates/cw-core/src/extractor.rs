@@ -134,18 +134,24 @@ fn extract_rust_errors(lines: &[&str], out: &mut Vec<ExtractedError>) {
         } else if let Some(caps) = test_hdr_re.captures(trimmed) {
             let test_name = caps.get(1).map(|m| m.as_str()).unwrap_or("unknown");
             let mut captured = vec![format!("FAILED test: {test_name}")];
+            let mut capture_next_non_empty = false;
             let mut j = i + 1;
-            while j < lines.len() && captured.len() < 7 {
+            while j < lines.len() && captured.len() < 8 {
                 let l = lines[j].trim_end();
                 let lt = l.trim();
-                if lt.is_empty() && captured.len() > 2 {
+                if lt.is_empty() && captured.len() > 2 && !capture_next_non_empty {
                     break;
                 }
                 if lt.starts_with("---- ") || lt == "failures:" {
                     break;
                 }
-                if lt.contains("panicked at")
-                    || lt.contains("assertion")
+                if capture_next_non_empty && !lt.is_empty() {
+                    captured.push(l.to_string());
+                    capture_next_non_empty = false;
+                } else if lt.contains("panicked at") {
+                    captured.push(l.to_string());
+                    capture_next_non_empty = true;
+                } else if lt.contains("assertion")
                     || lt.starts_with("left:")
                     || lt.starts_with("right:")
                     || lt.starts_with("note:")

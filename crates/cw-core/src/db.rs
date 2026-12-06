@@ -4,7 +4,7 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::{params, Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::cas::CasStore;
 
@@ -276,11 +276,27 @@ where
     unreachable!("retry loop returns on attempt == 3")
 }
 
-/// Runs V1.3 schema migrations (`PRAGMA user_version = 1`) safely inside `BEGIN IMMEDIATE`.
+/// Opens an existing SQLite database in strict read-only mode (no file creation, no WAL/write lock).
+pub fn open_db_readonly(path: &Path, busy_timeout_ms: u64) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(Duration::from_millis(busy_timeout_ms))?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    Ok(conn)
+}
+
+/// Runs V1.3 schema migrations (`PRAGMA user_version = 1`) only when needed,
+/// reading `user_version` outside any transaction to avoid write-lock contention.
 pub fn init_db(conn: &mut Connection) -> rusqlite::Result<()> {
+    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version >= 1 {
+        return Ok(());
+    }
     with_immediate_tx(conn, |tx| {
-        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version < 1 {
+        let tx_version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if tx_version < 1 {
             tx.execute_batch(SCHEMA_V1_SQL)?;
         }
         Ok::<(), rusqlite::Error>(())

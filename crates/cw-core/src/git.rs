@@ -1,12 +1,13 @@
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
 use regex::Regex;
 
 use crate::cas::{is_ignored_dir_path, is_sensitive_path};
+use crate::db::normalize_rel_path;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DirtyKind {
@@ -36,56 +37,249 @@ pub fn normalize_path(path: &Path) -> io::Result<String> {
     }
 }
 
-/// Resolves the Git repository root for `start`, supporting `git worktree` (`.git` file or dir).
+/// Resolves the Git repository root for `start` in pure Rust (zero subprocess spawn),
+/// supporting both `.git` directories and `git worktree` `.git` files.
 pub fn find_git_root(start: &Path) -> Option<PathBuf> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(start)
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+    let canon = dunce::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+    for ancestor in canon.ancestors() {
+        if ancestor.join(".git").exists() {
+            return Some(ancestor.to_path_buf());
+        }
     }
-    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if raw.is_empty() {
-        return None;
-    }
-    dunce::canonicalize(Path::new(&raw)).ok()
+    None
 }
 
-/// Returns the current Git branch name or detached short commit SHA.
+/// Returns the current Git branch name or detached short SHA in pure Rust (zero subprocess spawn).
 pub fn current_branch(repo_root: &Path) -> Option<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
+    let git_dir = resolve_git_dir(repo_root)?;
+    let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let trimmed = head.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if branch.is_empty() {
+    if let Some(rest) = trimmed.strip_prefix("ref: ") {
+        let r = rest.trim();
+        let branch = r.strip_prefix("refs/heads/").unwrap_or(r);
+        if !branch.is_empty() {
+            return Some(branch.to_string());
+        }
         return None;
     }
-    if branch != "HEAD" {
-        return Some(branch);
+    if trimmed.len() >= 7 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(format!("detached@{}", &trimmed[..7]));
     }
-    let sha_out = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(["rev-parse", "--short", "HEAD"])
-        .output()
-        .ok()?;
-    if !sha_out.status.success() {
-        return Some("HEAD".to_string());
+    None
+}
+
+fn resolve_git_dir(repo_root: &Path) -> Option<PathBuf> {
+    let dot_git = repo_root.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
     }
-    let sha = String::from_utf8_lossy(&sha_out.stdout).trim().to_string();
-    if sha.is_empty() {
-        Some("HEAD".to_string())
+    if dot_git.is_file() {
+        let content = fs::read_to_string(&dot_git).ok()?;
+        let line = content.lines().next()?.trim();
+        let raw_dir = line.strip_prefix("gitdir:")?.trim();
+        let p = PathBuf::from(raw_dir);
+        let joined = if p.is_absolute() {
+            p
+        } else {
+            repo_root.join(p)
+        };
+        return dunce::canonicalize(&joined).ok().or(Some(joined));
+    }
+    None
+}
+
+/// Validates that `raw_path` resolves strictly inside `workspace_root` and returns a normalized
+/// workspace-relative path. Rejects NUL bytes, NTFS ADS (`:`), trailing dots/spaces, symlinks,
+/// NTFS reparse points/junctions, and 8.3 short-name or `..` escapes, and handles Unicode case cleanly.
+pub fn resolve_safe_workspace_rel_path(workspace_root: &Path, raw_path: &str) -> Option<String> {
+    let trimmed = raw_path.trim_matches(['\r', '\n']);
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+
+    let canon_ws = dunce::canonicalize(workspace_root).ok()?;
+    let candidate = Path::new(trimmed);
+
+    let target = if candidate.is_absolute() {
+        let mut cur_prefix_seen = false;
+        for comp in candidate.components() {
+            match comp {
+                Component::Prefix(_) if !cur_prefix_seen => cur_prefix_seen = true,
+                Component::Prefix(_) => return None,
+                Component::Normal(seg) => {
+                    if !is_safe_segment(&seg.to_string_lossy()) {
+                        return None;
+                    }
+                }
+                Component::RootDir | Component::CurDir | Component::ParentDir => {}
+            }
+        }
+        candidate.to_path_buf()
     } else {
-        Some(format!("detached@{sha}"))
+        let mut depth: i32 = 0;
+        for comp in candidate.components() {
+            match comp {
+                Component::ParentDir => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return None;
+                    }
+                }
+                Component::Normal(seg) => {
+                    if !is_safe_segment(&seg.to_string_lossy()) {
+                        return None;
+                    }
+                    depth += 1;
+                }
+                Component::CurDir => {}
+                Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+        canon_ws.join(candidate)
+    };
+
+    if has_reparse_or_symlink_in_workspace(&canon_ws, &target) {
+        return None;
+    }
+
+    let resolved = resolve_canonical_existing_or_ancestor(&target)?;
+    if has_reparse_or_symlink_in_workspace(&canon_ws, &resolved) {
+        return None;
+    }
+
+    let rel = strip_workspace_prefix_components(&canon_ws, &resolved)?;
+    if rel.split(['/', '\\']).any(|s| !is_safe_segment(s)) {
+        return None;
+    }
+
+    let norm = normalize_rel_path(&rel);
+    if norm.is_empty() {
+        None
+    } else {
+        Some(norm)
+    }
+}
+
+fn is_safe_segment(seg: &str) -> bool {
+    if seg.is_empty() || seg == "." || seg == ".." {
+        return false;
+    }
+    if seg.contains(':') || seg.contains('\0') {
+        return false;
+    }
+    if seg.ends_with('.') || seg.ends_with(' ') {
+        return false;
+    }
+    true
+}
+
+fn is_symlink_or_reparse(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_reparse_or_symlink_in_workspace(canon_ws: &Path, target: &Path) -> bool {
+    if is_symlink_or_reparse(target) {
+        return true;
+    }
+    let Some(rel_parts) = strip_workspace_prefix_components_raw(canon_ws, target) else {
+        return false;
+    };
+    let mut cur = canon_ws.to_path_buf();
+    for part in rel_parts {
+        cur.push(part);
+        if is_symlink_or_reparse(&cur) {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_canonical_existing_or_ancestor(path: &Path) -> Option<PathBuf> {
+    if path.exists() {
+        return dunce::canonicalize(path).ok();
+    }
+    let mut tail_rev = Vec::new();
+    let mut cur = path;
+    loop {
+        if cur.exists() {
+            let mut base = dunce::canonicalize(cur).ok()?;
+            for seg in tail_rev.into_iter().rev() {
+                base.push(seg);
+            }
+            return Some(base);
+        }
+        let name = cur.file_name()?;
+        tail_rev.push(name.to_os_string());
+        cur = cur.parent()?;
+    }
+}
+
+fn strip_workspace_prefix_components_raw(
+    canon_ws: &Path,
+    target: &Path,
+) -> Option<Vec<std::ffi::OsString>> {
+    let ws_comps: Vec<Component<'_>> = canon_ws.components().collect();
+    let tgt_comps: Vec<Component<'_>> = target.components().collect();
+    if tgt_comps.len() <= ws_comps.len() {
+        return None;
+    }
+    for (w, t) in ws_comps.iter().zip(tgt_comps.iter()) {
+        if !components_equal(*w, *t) {
+            return None;
+        }
+    }
+    let mut rem = Vec::with_capacity(tgt_comps.len() - ws_comps.len());
+    for comp in &tgt_comps[ws_comps.len()..] {
+        match comp {
+            Component::Normal(s) => rem.push((*s).to_os_string()),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if rem.is_empty() {
+        None
+    } else {
+        Some(rem)
+    }
+}
+
+fn strip_workspace_prefix_components(canon_ws: &Path, target: &Path) -> Option<String> {
+    let rem = strip_workspace_prefix_components_raw(canon_ws, target)?;
+    let parts: Vec<String> = rem
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    Some(parts.join("/"))
+}
+
+fn components_equal(a: Component<'_>, b: Component<'_>) -> bool {
+    #[cfg(windows)]
+    {
+        a.as_os_str()
+            .to_string_lossy()
+            .to_lowercase()
+            == b.as_os_str().to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        a.as_os_str() == b.as_os_str()
     }
 }
 
@@ -141,9 +335,11 @@ pub fn is_cwignored(rel_path: &str, patterns: &[String]) -> bool {
     false
 }
 
-/// Lists dirty working-tree files using `git status --porcelain=v2 -z`, filtered by security/ignore rules.
+/// Lists dirty working-tree files using `git --no-optional-locks status --porcelain=v2 -z`,
+/// filtered by security/ignore rules.
 pub fn git_dirty_files(repo_root: &Path) -> io::Result<Vec<GitDirtyEntry>> {
     let output = Command::new("git")
+        .arg("--no-optional-locks")
         .arg("-C")
         .arg(repo_root)
         .args(["status", "--porcelain=v2", "-z", "--untracked-files=normal"])
@@ -229,6 +425,7 @@ pub fn read_head_baseline_filtered(
     let git_rel = rel_path.replace('\\', "/");
     let spec = format!("HEAD:{git_rel}");
     let output = Command::new("git")
+        .arg("--no-optional-locks")
         .arg("-C")
         .arg(repo_root)
         .args(["cat-file", "--filters", &spec])

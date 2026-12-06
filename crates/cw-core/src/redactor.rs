@@ -356,9 +356,57 @@ fn generic_and_structured_rules() -> Vec<SecretRule> {
             AllowlistMode::StrictPlaceholderOnly,
         ),
         SecretRule::new(
+            "x-api-key-header",
+            &["x-api-key"],
+            r#"(?i)X-Api-Key\s*:\s*([^\s'"`,;]{6,})"#,
+            1,
+            None,
+            AllowlistMode::StrictPlaceholderOnly,
+        ),
+        SecretRule::new(
+            "curl-user-password",
+            &["curl"],
+            r#"(?i)\bcurl\b[^\r\n]*\s(?:-u|--user)\s+['"]?[^:\s'"]+:([^\s'"]{3,})['"]?"#,
+            1,
+            None,
+            AllowlistMode::StrictPlaceholderOnly,
+        ),
+        SecretRule::new(
+            "cli-short-password",
+            &["-p"],
+            r#"(?i)\b(?:mysql|mysqldump|psql|redis-cli)\b[^\r\n]*\s-p([^\s'"`]{4,})"#,
+            1,
+            None,
+            AllowlistMode::StrictPlaceholderOnly,
+        ),
+        SecretRule::new(
+            "app-key-base64",
+            &["app_key"],
+            r#"(?i)\bAPP_KEY\s*=\s*(base64:[A-Za-z0-9+/=]{16,})"#,
+            1,
+            None,
+            AllowlistMode::StrictPlaceholderOnly,
+        ),
+        SecretRule::new(
             "cli-secret-flag",
             &["--password", "--passwd", "--pass", "--token", "--api-key", "--secret", "--access-token", "--auth-token", "--private-key", "--signing-key"],
             r#"(?i)(?:^|\s)--(?:password|passwd|pass|token|api-key|secret|access-token|auth-token|private-key|signing-key)(?:[ \t]+|=)['"]?([^\s'"`,;}\)]{4,})['"]?"#,
+            1,
+            None,
+            AllowlistMode::StrictPlaceholderOnly,
+        ),
+        SecretRule::new(
+            "explicit-password-kv-quoted",
+            &["pass", "pwd"],
+            r#"(?i)(?:["']?(?:[A-Z0-9_]*(?:DB_PASS(?:WORD)?|PASSWORD|PASSWD))["']?)[ \t]*[:=][ \t]*['"]([^'"\r\n]{4,})['"]"#,
+            1,
+            None,
+            AllowlistMode::StrictPlaceholderOnly,
+        ),
+        SecretRule::new(
+            "explicit-password-kv-unquoted",
+            &["pass", "pwd"],
+            r#"(?i)(?:["']?(?:[A-Z0-9_]*(?:DB_PASS(?:WORD)?|PASSWORD|PASSWD))["']?)[ \t]*[:=][ \t]*([^\s'"`,;}\)]{4,})"#,
             1,
             None,
             AllowlistMode::StrictPlaceholderOnly,
@@ -384,8 +432,8 @@ fn generic_and_structured_rules() -> Vec<SecretRule> {
             &["token"],
             r#"(?i)\b[A-Z0-9_]*TOKEN\b[ \t]*[:=][ \t]*['"]?([^\s'"`,;}\)]{8,})['"]?"#,
             1,
-            Some(2.8),
-            AllowlistMode::Standard,
+            None,
+            AllowlistMode::StrictPlaceholderOnly,
         ),
     ]
 }
@@ -503,7 +551,18 @@ fn is_placeholder_or_env_ref(val: &str) -> bool {
 
     if matches!(
         low.as_str(),
-        "changeme" | "example" | "placeholder" | "dummy" | "password" | "secret" | "token"
+        "changeme"
+            | "example"
+            | "placeholder"
+            | "dummy"
+            | "password"
+            | "secret"
+            | "token"
+            | "test"
+            | "none"
+            | "null"
+            | "true"
+            | "false"
     ) || low.contains("your_api_key")
         || low.contains("your-token")
         || low.contains("example_")

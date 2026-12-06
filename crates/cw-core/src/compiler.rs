@@ -1,12 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::cas::CasStore;
+use crate::db::normalize_rel_path;
+use crate::git::{find_git_root, git_dirty_files};
 use crate::graph::{compute_unified_diff, latest_handoff, workspace_stats};
 use crate::redactor::{shannon_entropy, SecretRedactor};
 
@@ -171,19 +174,72 @@ fn looks_like_source_path(tok: &str) -> bool {
             .any(|ext| low.ends_with(ext))
 }
 
-/// Applies 2nd-layer egress redaction, escapes boundary close tags, and wraps untrusted data
+/// Sanitizes untrusted text: removes zero-width chars, normalizes NFKC,
+/// runs 2nd-layer egress redaction, and escapes all `<` characters against tag injection.
+pub fn sanitize_untrusted_text(content: &str) -> String {
+    let stripped_zw: String = content
+        .chars()
+        .filter(|&c| !matches!(c, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{2060}'))
+        .collect();
+    let normalized: String = stripped_zw.nfkc().collect();
+    let scrubbed = egress_redact(&normalized);
+    scrubbed.replace('<', "&lt;")
+}
+
+/// Applies NFKC normalization, 2nd-layer egress redaction, `<` escaping, and wraps untrusted data
 /// with a per-response nonce boundary.
 pub fn wrap_untrusted(source: &str, nonce: &str, content: &str) -> String {
-    static CLOSE_TAG_RE: OnceLock<Regex> = OnceLock::new();
-    let close_re = CLOSE_TAG_RE
-        .get_or_init(|| Regex::new(r"(?i)</cw_untrusted_data").expect("valid close tag regex"));
+    let safe = sanitize_untrusted_text(content);
+    wrap_pre_sanitized(source, nonce, safe.trim())
+}
 
-    let scrubbed = egress_redact(content);
-    let escaped = close_re
-        .replace_all(&scrubbed, "&lt;/cw_untrusted_data")
-        .into_owned();
-    let trimmed = escaped.trim();
-    format!("<cw_untrusted_data nonce=\"{nonce}\" source=\"{source}\">\n{trimmed}\n</cw_untrusted_data>")
+fn wrap_pre_sanitized(source: &str, nonce: &str, safe_trimmed: &str) -> String {
+    format!("<cw_untrusted_data nonce=\"{nonce}\" source=\"{source}\">\n{safe_trimmed}\n</cw_untrusted_data>")
+}
+
+/// Generates a 128-bit cryptographic nonce (32 lowercase hex chars) using the OS CSPRNG.
+pub fn generate_nonce() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::fill(&mut bytes).is_ok() {
+        let mut hex = String::with_capacity(32);
+        for b in bytes {
+            use std::fmt::Write;
+            let _ = write!(hex, "{b:02x}");
+        }
+        return hex;
+    }
+    let seq = NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let seed = format!("fallback:{}:{seq}", std::process::id());
+    blake3::hash(seed.as_bytes()).to_hex()[..32].to_string()
+}
+
+/// Restricts a Git branch label to safe identifier characters `[A-Za-z0-9._/@-]`, max 64 chars.
+pub fn sanitize_branch_name(branch: &str) -> String {
+    let cleaned: String = branch
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '@' | '-'))
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "unknown".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn sanitize_meta_label(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | '`') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(max_chars)
+        .collect();
+    egress_redact(&cleaned)
 }
 
 fn resolve_nonce(opts: &CompileOptions) -> String {
@@ -193,9 +249,7 @@ fn resolve_nonce(opts: &CompileOptions) -> String {
             return trimmed.to_string();
         }
     }
-    let seq = NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let seed = format!("{}:{}:{seq}", opts.now_ms, std::process::id());
-    blake3::hash(seed.as_bytes()).to_hex()[..12].to_string()
+    generate_nonce()
 }
 
 /// Compiles a deterministic 0-token Work Capsule formatted in Markdown within `opts.max_tokens`.
@@ -295,20 +349,25 @@ fn render_metadata_section(
     };
 
     let stats = workspace_stats(conn, workspace_id)?;
-    let ws_name = Path::new(&root_path)
+    let ws_name_raw = Path::new(&root_path)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(&root_path);
-    let branch_str = branch.as_deref().unwrap_or("unknown");
+    let ws_name = sanitize_meta_label(ws_name_raw, 80);
+    let safe_root = sanitize_meta_label(&root_path, 200);
+    let branch_str = branch
+        .as_deref()
+        .map(sanitize_branch_name)
+        .unwrap_or_else(|| "unknown".to_string());
     let clients_str = if clients.is_empty() {
         "none".to_string()
     } else {
-        clients.join(", ")
+        sanitize_meta_label(&clients.join(", "), 80)
     };
     let paused_str = if paused != 0 { " | PAUSED" } else { "" };
 
     let text = format!(
-        "## ChronoWeave Capsule: {ws_name} (`{branch_str}`{paused_str})\n- Path: `{root_path}` | Clients: {clients_str} | Revs: {}, Cmds: {}, Open errors: {}",
+        "## ChronoWeave Capsule: {ws_name} (`{branch_str}`{paused_str})\n- Path: `{safe_root}` | Clients: {clients_str} | Revs: {}, Cmds: {}, Open errors: {}",
         stats.revision_count, stats.command_count, stats.unresolved_failures
     );
     Ok(Some(fit_plain_to_budget(&text, budget)))
@@ -547,6 +606,25 @@ fn render_files_section(
         return Ok(None);
     }
 
+    let root_path: Option<String> = conn
+        .query_row(
+            "SELECT root_path FROM workspaces WHERE id = ?1",
+            params![workspace_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let dirty_set: Option<HashSet<String>> = root_path
+        .as_deref()
+        .map(Path::new)
+        .filter(|p| p.exists() && find_git_root(p).is_some())
+        .and_then(|p| git_dirty_files(p).ok())
+        .map(|entries| {
+            entries
+                .into_iter()
+                .map(|e| normalize_rel_path(&e.rel_path))
+                .collect()
+        });
+
     let mut latest_by_path: HashMap<String, ActiveFileSummary> = HashMap::new();
     let mut recency_rank = 0i64;
     for (rev_id, rel_path, prev_hash, new_hash, added, removed) in rows {
@@ -556,8 +634,10 @@ fn render_files_section(
         let mentioned: i64 = conn.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM causal_links l
+                JOIN command_runs c ON c.id = l.source_id
                 WHERE l.workspace_id = ?1 AND l.target_type = 'file_rev'
                   AND l.target_id = ?2 AND l.relation = 'MENTIONED_IN_OUTPUT'
+                  AND c.status = 'failed'
             )",
             params![workspace_id, rev_id],
             |r| r.get(0),
@@ -572,6 +652,13 @@ fn render_files_section(
             params![workspace_id, rev_id],
             |r| r.get(0),
         )?;
+
+        if let Some(ref dirty) = dirty_set {
+            if !dirty.contains(&rel_path) && mentioned == 0 && edited_before_fail == 0 {
+                continue;
+            }
+        }
+
         let demoted = if is_demoted_file(&rel_path) { -500 } else { 0 };
         let score = mentioned * 100 + edited_before_fail * 50 + (40 - recency_rank) + demoted;
         recency_rank += 1;
@@ -587,6 +674,10 @@ fn render_files_section(
                 score,
             },
         );
+    }
+
+    if latest_by_path.is_empty() {
+        return Ok(None);
     }
 
     let mut files: Vec<ActiveFileSummary> = latest_by_path.into_values().collect();
@@ -639,6 +730,35 @@ fn render_files_section(
     )))
 }
 
+fn is_readonly_inspection_cmd(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    let low = trimmed.to_ascii_lowercase();
+    let first = low.split_whitespace().next().unwrap_or("");
+    let first_base = first
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(first)
+        .strip_suffix(".exe")
+        .unwrap_or(first);
+
+    if matches!(
+        first_base,
+        "cat" | "head" | "tail" | "wc" | "ls" | "dir" | "pwd" | "echo" | "rg" | "grep"
+            | "find" | "which" | "where" | "type" | "get-content" | "get-childitem"
+            | "select-string" | "test-path" | "gc" | "gci" | "sls"
+    ) {
+        return true;
+    }
+    if first_base == "git" {
+        let sub = low.split_whitespace().skip(1).find(|t| !t.starts_with('-')).unwrap_or("");
+        return matches!(
+            sub,
+            "status" | "log" | "diff" | "show" | "branch" | "rev-parse"
+        );
+    }
+    false
+}
+
 fn render_timeline_section(
     conn: &Connection,
     workspace_id: i64,
@@ -649,7 +769,7 @@ fn render_timeline_section(
         let mut stmt = conn.prepare(
             "SELECT status, command_redacted, exit_code, duration_ms
              FROM command_runs WHERE workspace_id = ?1
-             ORDER BY id DESC LIMIT 5",
+             ORDER BY id DESC LIMIT 20",
         )?;
         let rows = stmt
             .query_map(params![workspace_id], |r| {
@@ -663,8 +783,18 @@ fn render_timeline_section(
         return Ok(None);
     }
 
+    let mut meaningful: Vec<_> = cmds
+        .iter()
+        .filter(|(st, cmd, _, _)| st != "ok" || !is_readonly_inspection_cmd(cmd))
+        .take(5)
+        .cloned()
+        .collect();
+    if meaningful.is_empty() {
+        meaningful = cmds.into_iter().take(5).collect();
+    }
+
     let mut lines = Vec::new();
-    for (status, cmd, exit_code, dur) in cmds.into_iter().rev() {
+    for (status, cmd, exit_code, dur) in meaningful.into_iter().rev() {
         let code_str = exit_code.map_or("-".to_string(), |c| c.to_string());
         lines.push(format!("- [{status} exit={code_str} {dur}ms] `{cmd}`"));
     }
@@ -692,22 +822,55 @@ fn fit_wrapped_section(
     body: &str,
     budget_tokens: usize,
 ) -> String {
-    let wrapped = wrap_untrusted(source, nonce, body);
+    // S1 fix: ALWAYS sanitize & redact the full body BEFORE truncating to budget!
+    let safe_body = sanitize_untrusted_text(body);
+    let trimmed_safe = safe_body.trim();
+    let wrapped = wrap_pre_sanitized(source, nonce, trimmed_safe);
     let full = format!("{heading}\n{wrapped}");
     if estimate_tokens(&full) <= budget_tokens {
         return full;
     }
 
-    let empty_shell = format!("{heading}\n{}", wrap_untrusted(source, nonce, "\n... [truncated]"));
+    let empty_shell = format!(
+        "{heading}\n{}",
+        wrap_pre_sanitized(source, nonce, "... [truncated]")
+    );
     let shell_tokens = estimate_tokens(&empty_shell);
     let inner_budget_bytes = budget_tokens.saturating_sub(shell_tokens).saturating_mul(3);
-    let truncated_body = if inner_budget_bytes == 0 {
-        "[truncated]".to_string()
+    let truncated_safe = if inner_budget_bytes == 0 {
+        "... [truncated]".to_string()
     } else {
-        format!("{}... [truncated]", truncate_utf8_bytes(body, inner_budget_bytes))
+        let prefix = truncate_redacted_safely(trimmed_safe, inner_budget_bytes);
+        if prefix.is_empty() {
+            "... [truncated]".to_string()
+        } else {
+            format!("{prefix}\n... [truncated]")
+        }
     };
 
-    format!("{heading}\n{}", wrap_untrusted(source, nonce, &truncated_body))
+    format!(
+        "{heading}\n{}",
+        wrap_pre_sanitized(source, nonce, &truncated_safe)
+    )
+}
+
+fn truncate_redacted_safely(safe_text: &str, max_bytes: usize) -> String {
+    if safe_text.len() <= max_bytes {
+        return safe_text.to_string();
+    }
+    let slice = truncate_utf8_bytes(safe_text, max_bytes);
+    if let Some(last_nl) = slice.rfind('\n') {
+        if last_nl > 0 {
+            return safe_text[..last_nl].to_string();
+        }
+    }
+    // Single-line fallback: avoid cutting inside a `[REDACTED:...]` marker.
+    if let Some(open_idx) = slice.rfind("[REDACTED:") {
+        if !slice[open_idx..].contains(']') {
+            return slice[..open_idx].trim_end().to_string();
+        }
+    }
+    slice
 }
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
