@@ -6,3 +6,5 @@
 .agents/hooks.json
 fixtures/hook_probes/
 eval/m0/runs/
+eval/m0_real/work/
+eval/m0_real/runs/
