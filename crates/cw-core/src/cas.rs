@@ -211,6 +211,56 @@ impl CasStore {
         }
     }
 
+    /// Reads a file from disk with retry on transient Windows sharing violations.
+    pub fn blob_size_bytes(&self, hash: &str) -> io::Result<Option<u64>> {
+        let path = self.blob_path(hash)?;
+        match fs::metadata(&path) {
+            Ok(meta) => Ok(Some(meta.len())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Lists all valid `.zst` blobs stored in CAS along with their on-disk sizes and modified times.
+    pub fn list_blobs_with_sizes(&self) -> io::Result<Vec<(String, u64, std::time::SystemTime)>> {
+        if !self.root.exists() {
+            return Ok(Vec::new());
+        }
+        let mut blobs = Vec::new();
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            for sub in fs::read_dir(&path)? {
+                let sub = sub?;
+                let sub_path = sub.path();
+                if !sub_path.is_file() {
+                    continue;
+                }
+                let Some(file_name) = sub_path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if file_name.starts_with(".tmp-") {
+                    continue;
+                }
+                let Some(stem) = file_name.strip_suffix(".zst") else {
+                    continue;
+                };
+                if Self::validate_hash(stem).is_err() {
+                    continue;
+                }
+                let meta = sub.metadata()?;
+                let mtime = meta
+                    .modified()
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                blobs.push((stem.to_string(), meta.len(), mtime));
+            }
+        }
+        Ok(blobs)
+    }
+
     /// Computes total disk usage of stored `.zst` blobs in bytes.
     pub fn total_size_bytes(&self) -> io::Result<u64> {
         if !self.root.exists() {
@@ -233,6 +283,11 @@ impl CasStore {
         }
         Ok(total)
     }
+}
+
+/// Reads an arbitrary file from disk while retrying transient Windows sharing violations.
+pub fn read_file_with_retry(path: &Path) -> io::Result<Vec<u8>> {
+    retry_sharing_violation(|| fs::read(path))
 }
 
 fn retry_sharing_violation<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {

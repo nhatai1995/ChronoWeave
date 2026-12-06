@@ -1,4 +1,3 @@
-use std::fs;
 use std::io;
 use std::path::Path;
 
@@ -74,6 +73,39 @@ pub struct WorkspaceStats {
     pub unresolved_failures: i64,
     pub handoff_count: i64,
     pub has_meaningful_state: bool,
+}
+
+/// Returns all registered workspaces ordered by `id`.
+pub fn list_workspaces(conn: &Connection) -> rusqlite::Result<Vec<WorkspaceInfo>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, root_path, current_branch, paused, created_at
+         FROM workspaces ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(WorkspaceInfo {
+            id: row.get(0)?,
+            root_path: row.get(1)?,
+            current_branch: row.get(2)?,
+            paused: row.get::<_, i64>(3)? != 0,
+            created_at: row.get(4)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// Updates the recorded `current_branch` for `workspace_id`.
+pub fn update_workspace_branch(
+    conn: &mut Connection,
+    workspace_id: i64,
+    branch: Option<&str>,
+) -> rusqlite::Result<()> {
+    with_immediate_tx(conn, |tx| {
+        tx.execute(
+            "UPDATE workspaces SET current_branch = ?1 WHERE id = ?2",
+            params![branch, workspace_id],
+        )?;
+        Ok::<(), rusqlite::Error>(())
+    })
 }
 
 /// Looks up a registered workspace by normalized `root_path`.
@@ -744,6 +776,36 @@ pub fn capture_file_revision(
     prev_hash_override: Option<String>,
     now_ms: i64,
 ) -> io::Result<Option<RecordedRevision>> {
+    capture_file_revision_with_kind(
+        conn,
+        cas,
+        workspace_id,
+        workspace_root,
+        session_id,
+        source,
+        agent_session_id,
+        rel_path,
+        prev_hash_override,
+        None,
+        now_ms,
+    )
+}
+
+/// Same as `capture_file_revision`, allowing an explicit `event_kind` override (e.g. `"offline_change"`).
+#[allow(clippy::too_many_arguments)]
+pub fn capture_file_revision_with_kind(
+    conn: &mut Connection,
+    cas: &CasStore,
+    workspace_id: i64,
+    workspace_root: &Path,
+    session_id: Option<i64>,
+    source: &str,
+    agent_session_id: Option<&str>,
+    rel_path: &str,
+    prev_hash_override: Option<String>,
+    event_kind_override: Option<&str>,
+    now_ms: i64,
+) -> io::Result<Option<RecordedRevision>> {
     let Some(norm_path) = resolve_safe_workspace_rel_path(workspace_root, rel_path) else {
         return Ok(None);
     };
@@ -756,7 +818,7 @@ pub fn capture_file_revision(
     }
 
     let disk_path = workspace_root.join(&norm_path);
-    let new_bytes = match fs::read(&disk_path) {
+    let new_bytes = match crate::cas::read_file_with_retry(&disk_path) {
         Ok(bytes) => Some(bytes),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
@@ -789,13 +851,14 @@ pub fn capture_file_revision(
     let (lines_added, lines_removed) =
         count_line_delta(prev_bytes.as_deref(), new_bytes.as_deref());
 
-    let event_kind = if prev_blob_hash.is_none() && new_blob_hash.is_some() {
+    let default_kind = if prev_blob_hash.is_none() && new_blob_hash.is_some() {
         "create"
     } else if prev_blob_hash.is_some() && new_blob_hash.is_none() {
         "delete"
     } else {
         "edit"
     };
+    let event_kind = event_kind_override.unwrap_or(default_kind);
 
     let rev = NewFileRevision {
         workspace_id,
@@ -814,6 +877,72 @@ pub fn capture_file_revision(
     record_file_revision(conn, &rev)
         .map(Some)
         .map_err(|e| io::Error::other(e.to_string()))
+}
+
+/// Reconciles offline working-tree edits, deletions, and reverts against the last recorded
+/// `file_revisions` / `HEAD` baseline, recording changes as `event_kind = "offline_change"`.
+pub fn reconcile_workspace_offline_changes(
+    conn: &mut Connection,
+    cas: &CasStore,
+    workspace_id: i64,
+    workspace_root: &Path,
+    now_ms: i64,
+) -> io::Result<usize> {
+    let mut candidates = std::collections::BTreeSet::new();
+
+    if let Ok(dirty) = crate::git::git_dirty_files(workspace_root) {
+        for entry in dirty {
+            candidates.insert(normalize_rel_path(&entry.rel_path));
+        }
+    }
+
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT fr.rel_path
+                 FROM file_revisions fr
+                 INNER JOIN (
+                     SELECT rel_path, MAX(id) AS max_id
+                     FROM file_revisions
+                     WHERE workspace_id = ?1
+                     GROUP BY rel_path
+                 ) latest ON fr.id = latest.max_id
+                 WHERE fr.new_blob_hash IS NOT NULL",
+            )
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        let tracked = stmt
+            .query_map(params![workspace_id], |r| r.get::<_, String>(0))
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        for p in tracked.flatten() {
+            candidates.insert(normalize_rel_path(&p));
+        }
+    }
+
+    let gitignore = crate::git::read_gitignore_rules(workspace_root);
+    let mut recorded = 0usize;
+    for rel_path in candidates {
+        if rel_path.is_empty() || crate::git::is_gitignored(&rel_path, &gitignore) {
+            continue;
+        }
+        if capture_file_revision_with_kind(
+            conn,
+            cas,
+            workspace_id,
+            workspace_root,
+            None,
+            "daemon",
+            None,
+            &rel_path,
+            None,
+            Some("offline_change"),
+            now_ms,
+        )?
+        .is_some()
+        {
+            recorded += 1;
+        }
+    }
+    Ok(recorded)
 }
 
 fn resolve_prev_blob_hash(

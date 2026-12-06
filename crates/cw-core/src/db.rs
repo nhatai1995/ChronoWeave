@@ -694,7 +694,7 @@ pub fn checkpoint_truncate_with_retry(conn: &Connection) -> rusqlite::Result<boo
     Ok(false)
 }
 
-fn purge_cas_inside_tx(cas: Option<&CasStore>, orphans: &[String]) -> io::Result<usize> {
+pub(crate) fn purge_cas_inside_tx(cas: Option<&CasStore>, orphans: &[String]) -> io::Result<usize> {
     let Some(store) = cas else {
         return Ok(0);
     };
@@ -740,7 +740,7 @@ fn query_ids<P: rusqlite::Params>(
     Ok(ids)
 }
 
-fn delete_fts_entities(
+pub(crate) fn delete_fts_entities(
     tx: &Transaction<'_>,
     workspace_id: i64,
     entity_type: &str,
@@ -756,7 +756,7 @@ fn delete_fts_entities(
     Ok(())
 }
 
-fn cleanup_orphaned_links(tx: &Transaction<'_>, workspace_id: i64) -> rusqlite::Result<()> {
+pub(crate) fn cleanup_orphaned_links(tx: &Transaction<'_>, workspace_id: i64) -> rusqlite::Result<()> {
     tx.execute(
         "DELETE FROM causal_links
          WHERE workspace_id = ?1
@@ -771,7 +771,7 @@ fn cleanup_orphaned_links(tx: &Transaction<'_>, workspace_id: i64) -> rusqlite::
     Ok(())
 }
 
-fn collect_unreferenced_hashes(
+pub(crate) fn collect_unreferenced_hashes(
     tx: &Transaction<'_>,
     candidates: HashSet<String>,
 ) -> rusqlite::Result<Vec<String>> {

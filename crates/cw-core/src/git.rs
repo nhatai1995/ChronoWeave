@@ -71,7 +71,8 @@ pub fn current_branch(repo_root: &Path) -> Option<String> {
     None
 }
 
-fn resolve_git_dir(repo_root: &Path) -> Option<PathBuf> {
+/// Resolves the `.git` directory for `repo_root`, supporting `.git` worktree pointer files.
+pub fn resolve_git_dir(repo_root: &Path) -> Option<PathBuf> {
     let dot_git = repo_root.join(".git");
     if dot_git.is_dir() {
         return Some(dot_git);
@@ -89,6 +90,14 @@ fn resolve_git_dir(repo_root: &Path) -> Option<PathBuf> {
         return dunce::canonicalize(&joined).ok().or(Some(joined));
     }
     None
+}
+
+/// Returns `true` when `repo_root` currently has an active rebase in progress.
+pub fn is_git_rebase_in_progress(repo_root: &Path) -> bool {
+    let Some(git_dir) = resolve_git_dir(repo_root) else {
+        return false;
+    };
+    git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists()
 }
 
 /// Validates that `raw_path` resolves strictly inside `workspace_root` and returns a normalized
@@ -333,6 +342,180 @@ pub fn is_cwignored(rel_path: &str, patterns: &[String]) -> bool {
         }
     }
     false
+}
+
+/// Reads raw non-empty, non-comment pattern lines from `<workspace_root>/.gitignore`.
+pub fn read_gitignore_rules(workspace_root: &Path) -> Vec<String> {
+    let path = workspace_root.join(".gitignore");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .map(|l| l.trim_end_matches(['\r', '\n']).trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Evaluates root `.gitignore` rules (last-match-wins, `!` negation, trailing `/`, leading `/`, `*`/`?`/`**`).
+pub fn is_gitignored(rel_path: &str, rules: &[String]) -> bool {
+    if rules.is_empty() {
+        return false;
+    }
+    let clean = normalize_gitignore_subject(rel_path);
+    if clean.is_empty() {
+        return false;
+    }
+
+    let mut ignored = false;
+    for raw in rules {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let (negated, pat_raw) = if let Some(rest) = trimmed.strip_prefix('!') {
+            (true, rest)
+        } else {
+            (false, trimmed)
+        };
+        if matches_gitignore_pattern(&clean, pat_raw) {
+            ignored = !negated;
+        }
+    }
+    ignored
+}
+
+fn normalize_gitignore_subject(raw: &str) -> String {
+    let forward = raw.replace('\\', "/");
+    let stripped = forward.strip_prefix("./").unwrap_or(&forward).trim_start_matches('/');
+    #[cfg(windows)]
+    {
+        stripped.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        stripped.to_string()
+    }
+}
+
+fn matches_gitignore_pattern(rel_path: &str, raw_pat: &str) -> bool {
+    let pat_fwd = raw_pat.replace('\\', "/");
+    let dir_only = pat_fwd.ends_with('/');
+    let mut pat = pat_fwd.trim_end_matches('/').to_string();
+    let anchored = pat.starts_with('/');
+    if anchored {
+        pat = pat.trim_start_matches('/').to_string();
+    }
+    if pat.is_empty() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        pat = pat.to_lowercase();
+    }
+
+    let has_slash = pat.contains('/');
+    if dir_only {
+        if anchored || has_slash {
+            let prefix_pat = format!("{pat}/**");
+            glob_match_path(&prefix_pat, rel_path) || glob_match_path(&pat, rel_path)
+        } else {
+            // Unanchored dir rule matches any ancestor directory segment in `rel_path`.
+            let segs: Vec<&str> = rel_path.split('/').collect();
+            segs.iter()
+                .enumerate()
+                .any(|(idx, seg)| idx + 1 < segs.len() && glob_match_segment(&pat, seg))
+                || glob_match_segment(&pat, segs.last().copied().unwrap_or(""))
+        }
+    } else if anchored || has_slash {
+        glob_match_path(&pat, rel_path)
+    } else {
+        let base = rel_path.rsplit('/').next().unwrap_or(rel_path);
+        glob_match_segment(&pat, base)
+    }
+}
+
+fn glob_match_segment(pat: &str, text: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    glob_chars_rec(&p, &t, false)
+}
+
+fn glob_match_path(pat: &str, path: &str) -> bool {
+    let p_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+    let t_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if glob_segs_rec(&p_segs, &t_segs) {
+        return true;
+    }
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = path.chars().collect();
+    glob_chars_rec(&p, &t, true)
+}
+
+fn glob_segs_rec(p: &[&str], t: &[&str]) -> bool {
+    if p.is_empty() {
+        return t.is_empty();
+    }
+    if p[0] == "**" {
+        if glob_segs_rec(&p[1..], t) {
+            return true;
+        }
+        if !t.is_empty() {
+            return glob_segs_rec(p, &t[1..]);
+        }
+        return false;
+    }
+    if t.is_empty() {
+        return false;
+    }
+    glob_match_segment(p[0], t[0]) && glob_segs_rec(&p[1..], &t[1..])
+}
+
+fn glob_chars_rec(p: &[char], t: &[char], allow_star_cross_slash: bool) -> bool {
+    let mut pi = 0usize;
+    let mut ti = 0usize;
+    while pi < p.len() {
+        if p[pi] == '*' {
+            if pi + 1 < p.len() && p[pi + 1] == '*' {
+                while pi + 1 < p.len() && p[pi + 1] == '*' {
+                    pi += 1;
+                }
+                let rest_p = &p[pi + 1..];
+                for skip in ti..=t.len() {
+                    if glob_chars_rec(rest_p, &t[skip..], allow_star_cross_slash) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            let rest_p = &p[pi + 1..];
+            for skip in ti..=t.len() {
+                if glob_chars_rec(rest_p, &t[skip..], allow_star_cross_slash) {
+                    return true;
+                }
+                if skip < t.len() && !allow_star_cross_slash && t[skip] == '/' {
+                    break;
+                }
+            }
+            return false;
+        }
+        if ti >= t.len() {
+            return false;
+        }
+        if p[pi] == '?' {
+            if t[ti] == '/' {
+                return false;
+            }
+            pi += 1;
+            ti += 1;
+        } else if p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else {
+            return false;
+        }
+    }
+    ti == t.len()
 }
 
 /// Lists dirty working-tree files using `git --no-optional-locks status --porcelain=v2 -z`,
