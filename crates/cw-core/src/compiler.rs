@@ -512,6 +512,8 @@ struct ActiveFileSummary {
     score: i64,
 }
 
+type ActiveFileRow = (i64, String, Option<String>, Option<String>, i64, i64);
+
 fn render_files_section(
     conn: &Connection,
     cas: &CasStore,
@@ -520,7 +522,7 @@ fn render_files_section(
     nonce: &str,
     budget: usize,
 ) -> rusqlite::Result<Option<String>> {
-    let rows: Vec<(i64, String, Option<String>, Option<String>, i64, i64)> = {
+    let rows: Vec<ActiveFileRow> = {
         let mut stmt = conn.prepare(
             "SELECT r.id, r.rel_path, r.prev_blob_hash, r.new_blob_hash, r.lines_added, r.lines_removed
              FROM file_revisions r

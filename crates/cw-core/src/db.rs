@@ -303,7 +303,7 @@ pub fn allocate_seq_in_tx(tx: &Transaction<'_>) -> rusqlite::Result<i64> {
 
 /// Allocates the next monotonic sequence number inside a `BEGIN IMMEDIATE` transaction.
 pub fn allocate_seq_immediate(conn: &mut Connection) -> rusqlite::Result<i64> {
-    with_immediate_tx(conn, |tx| allocate_seq_in_tx(tx))
+    with_immediate_tx(conn, allocate_seq_in_tx)
 }
 
 /// Registers (or updates branch for) a workspace and returns its `id`.
@@ -450,6 +450,8 @@ fn mark_reverted_chain(
     Ok(ids)
 }
 
+type RevertAnchor = (i64, Option<String>, Option<String>);
+
 fn find_revert_anchor(
     tx: &Transaction<'_>,
     workspace_id: i64,
@@ -457,7 +459,7 @@ fn find_revert_anchor(
     norm_path: &str,
     before_id: i64,
     target_hash: &str,
-) -> rusqlite::Result<Option<(i64, Option<String>, Option<String>)>> {
+) -> rusqlite::Result<Option<RevertAnchor>> {
     tx.query_row(
         "SELECT id, prev_blob_hash, new_blob_hash
          FROM file_revisions

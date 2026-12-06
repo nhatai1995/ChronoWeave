@@ -98,7 +98,7 @@ pub fn read_cwignore(repo_root: &Path) -> Vec<String> {
     raw.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(|line| normalize_cwignore_pattern(line))
+        .map(normalize_cwignore_pattern)
         .collect()
 }
 
