@@ -31,7 +31,12 @@ jobs:
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Build workspace binaries
+        run: cargo build --workspace --bins
+
       - name: Run workspace tests
+        env:
+          CW_ALLOW_ELEVATED_DAEMON: "1"
         run: cargo test --workspace
 
       - name: Build release binaries

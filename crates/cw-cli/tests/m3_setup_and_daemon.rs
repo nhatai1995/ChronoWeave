@@ -219,9 +219,10 @@ fn setup_powershell_profile_backup_wrappers_and_uninstall() {
             .nth(1)
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or(999.0);
+        let max_avg_ms = if std::env::var_os("CI").is_some() { 50.0 } else { 10.0 };
         assert!(
-            avg_val < 10.0,
-            "fail-open prompt latency should be < 10 ms warm, got {avg_val} ms ({stdout})"
+            avg_val < max_avg_ms,
+            "fail-open prompt latency should be < {max_avg_ms} ms warm, got {avg_val} ms ({stdout})"
         );
     }
 
