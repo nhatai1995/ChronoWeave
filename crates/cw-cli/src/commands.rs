@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use cw_core::checkpoint::{
-    create_checkpoint, list_checkpoints, rollback_checkpoint, RollbackOptions,
+    create_checkpoint, delete_checkpoint, list_checkpoints, rollback_checkpoint, RollbackOptions,
 };
 use cw_core::compiler::{compile_capsule, estimate_tokens, CompileOptions};
 use cw_core::config::{data_dir, CliOverrides, CwConfig};
@@ -17,7 +17,9 @@ use cw_core::ipc::DaemonRequest;
 use crate::common::{
     now_ms, open_workspace_ctx, refresh_branch_if_present, require_registered_workspace,
 };
-use crate::daemon_ctl::{find_daemon_binary, send_daemon_request};
+use crate::daemon_ctl::{
+    find_daemon_binary, send_daemon_request, send_daemon_request_detailed, DaemonIpcError,
+};
 use crate::setup_ps::is_powershell_hook_installed;
 
 pub fn cmd_init(path: Option<&Path>, overrides: &CliOverrides) -> Result<(), String> {
@@ -137,10 +139,20 @@ pub fn cmd_handoff(
 pub fn cmd_checkpoint(
     label: Option<&str>,
     list: bool,
+    delete_target: Option<&str>,
     limit: usize,
     workspace: Option<&Path>,
     overrides: &CliOverrides,
 ) -> Result<(), String> {
+    if let Some(target) = delete_target {
+        let mut ctx = open_workspace_ctx(workspace, overrides)?;
+        let ws = require_registered_workspace(&ctx)?;
+        let cp = delete_checkpoint(&mut ctx.conn, ws.id, target)
+            .map_err(|e| format!("delete checkpoint failed: {e}"))?;
+        println!("Deleted checkpoint #{} (label={})", cp.id, cp.label);
+        return Ok(());
+    }
+
     if list {
         let ctx = open_workspace_ctx(workspace, overrides)?;
         let ws = require_registered_workspace(&ctx)?;
@@ -176,6 +188,11 @@ pub fn cmd_checkpoint(
         "Created checkpoint #{} (label={}, files={}, skipped={}, manifest={})",
         report.id, report.label, report.file_count, report.skipped_files, report.manifest_hash
     );
+    if report.cap_exceeded {
+        eprintln!(
+            "WARNING: checkpoint safety cap reached; excess dirty files were marked as `skipped` and left untouched."
+        );
+    }
     Ok(())
 }
 
@@ -444,14 +461,23 @@ pub fn cmd_doctor(workspace: Option<&Path>, overrides: &CliOverrides) -> bool {
         println!("[WARN] daemon binary: chronoweave-daemon not found alongside cw");
     }
 
-    match send_daemon_request(&ctx.data_dir, &DaemonRequest::Status, 250) {
+    match send_daemon_request_detailed(&ctx.data_dir, &DaemonRequest::Status, 250) {
         Ok(resp) if resp.ok => println!(
             "[OK] daemon: {} (pid={}, watched_workspaces={})",
             resp.message,
             resp.pid.unwrap_or(0),
             resp.watched_workspaces.unwrap_or(0)
         ),
-        _ => println!("[WARN] daemon: stopped (run `cw daemon start` or `cw setup`)"),
+        Ok(resp) => println!("[WARN] daemon: {}", resp.message),
+        Err(DaemonIpcError::AccessDenied(e)) => {
+            println!("[WARN] daemon: access denied ({e})");
+        }
+        Err(DaemonIpcError::TimedOut(e)) => {
+            println!("[WARN] daemon: unresponsive/timed out ({e})");
+        }
+        Err(DaemonIpcError::NotRunning(_)) | Err(DaemonIpcError::Other(_)) => {
+            println!("[WARN] daemon: stopped (run `cw daemon start` or `cw setup`)");
+        }
     }
 
     if let Some(ps_path) = is_powershell_hook_installed() {

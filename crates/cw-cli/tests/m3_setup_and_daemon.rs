@@ -121,11 +121,9 @@ fn setup_powershell_profile_backup_wrappers_and_uninstall() {
     assert!(written.contains("# existing user settings"));
     assert!(written.contains("# >>> ChronoWeave Hook >>>"));
     assert!(written.contains("NamedPipeClientStream"));
-    assert!(written.contains("function global:cargo"));
-    assert!(written.contains("function global:npm"));
-    assert!(written.contains("function global:pytest"));
-    assert!(written.contains("function global:go"));
-    assert!(written.contains("function global:dotnet"));
+    assert!(written.contains("PipesAclExtensions"));
+    assert!(written.contains("PreCommandLookupAction"));
+    assert!(!written.contains("function global:cargo"));
 
     // Idempotency check + backup preservation (must not clobber .bak).
     fs::write(&bak_path, "sentinel_bak_do_not_overwrite").unwrap();
@@ -146,13 +144,24 @@ fn setup_powershell_profile_backup_wrappers_and_uninstall() {
         "sentinel_bak_do_not_overwrite"
     );
 
-    // 3. Real Windows PowerShell fail-open & I5 ($? / $LASTEXITCODE) + warm latency check (daemon OFF):
+    // 3. Real Windows PowerShell fail-open, I5 ($? / $LASTEXITCODE), N1/N6 argv/pipeline preservation, and warm latency check (daemon OFF):
     #[cfg(windows)]
     {
+        let shim_dir = TempDir::new().unwrap();
+        let shim_str = shim_dir.path().to_string_lossy().into_owned();
+        fs::write(shim_dir.path().join("cargo.cmd"), "@echo ARGS=[%*]\r\n").unwrap();
+
         let ps_script = format!(
             "$ErrorActionPreference = 'Stop'; \
-             . '{}'; \
+             $env:PATH = '{shim};' + $env:PATH; \
+             . '{prof}'; \
+             $a1 = (cargo build --release -p cw-core) -join ''; \
+             $a2 = (cargo build -v) -join ''; \
+             $a3 = (cargo clippy -- -D warnings) -join ''; \
+             $pipe = (cargo build -v | Select-String -Pattern '-v') -join ''; \
              $script:__cw_orig_prompt = {{ \"OK=$?|CODE=$LASTEXITCODE\" }}; \
+             cmd /c exit 7; \
+             $directOk = $?; \
              cmd /c exit 7; \
              $p1 = prompt; \
              $saved = $LASTEXITCODE; \
@@ -161,8 +170,9 @@ fn setup_powershell_profile_backup_wrappers_and_uninstall() {
              for ($i = 0; $i -lt 10; $i++) {{ $null = prompt }}; \
              $sw.Stop(); \
              $avgMs = $sw.Elapsed.TotalMilliseconds / 10.0; \
-             Write-Output \"PROMPT=$p1|SAVED=$saved|AVG_OFF_MS=$([math]::Round($avgMs,2))\"",
-            profile_str.replace('\'', "''")
+             Write-Output \"A1=$a1|A2=$a2|A3=$a3|PIPE=$pipe|DIRECT_OK=$directOk|PROMPT=$p1|SAVED=$saved|AVG_OFF_MS=$([math]::Round($avgMs,2))\"",
+            shim = shim_str.replace('\'', "''"),
+            prof = profile_str.replace('\'', "''")
         );
         let ps_out = Command::new("powershell.exe")
             .current_dir(repo.path())
@@ -175,6 +185,26 @@ fn setup_powershell_profile_backup_wrappers_and_uninstall() {
             String::from_utf8_lossy(&ps_out.stderr)
         );
         let stdout = String::from_utf8_lossy(&ps_out.stdout);
+        assert!(
+            stdout.contains("A1=ARGS=[build --release -p cw-core]"),
+            "N1 `-p` arg broken: {stdout}"
+        );
+        assert!(
+            stdout.contains("A2=ARGS=[build -v]"),
+            "N1 `-v` arg broken: {stdout}"
+        );
+        assert!(
+            stdout.contains("A3=ARGS=[clippy -- -D warnings]"),
+            "N1 `--` separator broken: {stdout}"
+        );
+        assert!(
+            stdout.contains("PIPE=ARGS=[build -v]"),
+            "N6 PowerShell pipeline broken: {stdout}"
+        );
+        assert!(
+            stdout.contains("DIRECT_OK=False"),
+            "PreCommandLookupAction clobbered $? after failed command: {stdout}"
+        );
         assert!(
             stdout.contains("PROMPT=OK=False|CODE=7|SAVED=7"),
             "unexpected powershell prompt/status preservation output: {stdout}"

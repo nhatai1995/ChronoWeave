@@ -95,6 +95,18 @@ fn cli_checkpoint_list_run_autocheckpoint_dry_run_and_rollback() {
         fs::read_to_string(repo.path().join("src/lib.rs")).unwrap(),
         saved_code
     );
+
+    // N3: CLI checkpoint delete (`cw checkpoint delete <label>` and `--delete <label>`).
+    let del1 = run_cw(repo.path(), data.path(), &["checkpoint", "delete", "before-risky"]);
+    assert!(
+        del1.status.success(),
+        "checkpoint delete failed: {}",
+        String::from_utf8_lossy(&del1.stderr)
+    );
+    assert!(String::from_utf8_lossy(&del1.stdout).contains("Deleted checkpoint"));
+    let list_after = run_cw(repo.path(), data.path(), &["checkpoint", "--list"]);
+    assert!(list_after.status.success());
+    assert!(!String::from_utf8_lossy(&list_after.stdout).contains("before-risky"));
 }
 
 #[test]

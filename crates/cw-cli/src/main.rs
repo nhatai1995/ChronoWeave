@@ -52,11 +52,14 @@ enum Commands {
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
     },
-    /// Saves or lists lossless working-tree checkpoints in Private CAS.
+    /// Saves, lists, or deletes lossless working-tree checkpoints in Private CAS.
     Checkpoint {
         label: Option<String>,
+        target: Option<String>,
         #[arg(long)]
         list: bool,
+        #[arg(long)]
+        delete: Option<String>,
         #[arg(long, default_value_t = 20)]
         limit: usize,
         #[arg(long)]
@@ -253,16 +256,28 @@ fn main() {
         }
         Commands::Checkpoint {
             label,
+            target,
             list,
+            delete,
             limit,
             workspace,
-        } => run_unit(commands::cmd_checkpoint(
-            label.as_deref(),
-            list,
-            limit,
-            workspace.as_deref(),
-            &overrides,
-        )),
+        } => {
+            let delete_target = if delete.is_some() {
+                delete
+            } else if label.as_deref() == Some("delete") {
+                target
+            } else {
+                None
+            };
+            run_unit(commands::cmd_checkpoint(
+                label.as_deref(),
+                list,
+                delete_target.as_deref(),
+                limit,
+                workspace.as_deref(),
+                &overrides,
+            ))
+        }
         Commands::Rollback {
             target,
             dry_run,
