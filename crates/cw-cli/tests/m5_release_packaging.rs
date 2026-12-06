@@ -88,12 +88,12 @@ fn windows_install_ps1_verifies_sha256_installs_and_rejects_tampered_checksum() 
     fs::write(stage.path().join("README.md"), b"# ChronoWeave\n").unwrap();
     fs::write(stage.path().join("NOTICE"), b"MIT\n").unwrap();
 
-    // Compress-Archive + real SHA256 using PowerShell (single-quoted args only),
-    // then write SHA256SUMS.txt directly from Rust to avoid -Command quoting quirks.
-    let stage_glob = stage.path().join("*").to_string_lossy().replace('\'', "''");
+    // Create zip archive + SHA256 using native .NET APIs (immune to pwsh->powershell
+    // PSModulePath mismatches on CI), then write SHA256SUMS.txt directly from Rust.
+    let stage_ps = stage.path().to_string_lossy().replace('\'', "''");
     let archive_ps = archive_path.to_string_lossy().replace('\'', "''");
     let pack_cmd = format!(
-        "$ProgressPreference = 'SilentlyContinue'; Compress-Archive -Path '{stage_glob}' -DestinationPath '{archive_ps}' -Force; (Get-FileHash -Path '{archive_ps}' -Algorithm SHA256).Hash.ToLowerInvariant()"
+        "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory('{stage_ps}', '{archive_ps}'); $sha = [System.Security.Cryptography.SHA256]::Create(); $fs = [System.IO.File]::OpenRead('{archive_ps}'); try {{ [System.BitConverter]::ToString($sha.ComputeHash($fs)).Replace('-', '').ToLowerInvariant() }} finally {{ $fs.Dispose(); $sha.Dispose() }}"
     );
     let pack = Command::new("powershell")
         .args(["-NoProfile", "-Command", &pack_cmd])

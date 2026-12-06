@@ -23,6 +23,19 @@ $ProgressPreference = "SilentlyContinue"
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
+function Get-Sha256Hex {
+    param([string]$Path)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        $bytes = $sha.ComputeHash($stream)
+        return [System.BitConverter]::ToString($bytes).Replace("-", "").ToLowerInvariant()
+    } finally {
+        $stream.Dispose()
+        $sha.Dispose()
+    }
+}
+
 $Target = "x86_64-pc-windows-msvc"
 
 if ($Version -eq "latest") {
@@ -71,7 +84,7 @@ try {
     }
 
     $ExpectedSha = $null
-    foreach ($line in Get-Content -Path $SumsPath) {
+    foreach ($line in [System.IO.File]::ReadAllLines($SumsPath)) {
         if ([string]::IsNullOrWhiteSpace($line)) {
             continue
         }
@@ -88,14 +101,15 @@ try {
         throw "Checksum entry for $Archive not found in SHA256SUMS.txt"
     }
 
-    $ActualSha = (Get-FileHash -Path $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $ActualSha = Get-Sha256Hex -Path $ArchivePath
     if ($ExpectedSha -ne $ActualSha) {
         throw "SHA256 mismatch for $Archive (expected $ExpectedSha, got $ActualSha)"
     }
     Write-Output "Verified SHA256: $ActualSha"
 
     $ExtractDir = Join-Path $TmpDir "extract"
-    Expand-Archive -Path $ArchivePath -DestinationPath $ExtractDir -Force
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($ArchivePath, $ExtractDir)
 
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
