@@ -5,9 +5,11 @@ use std::thread;
 use cw_core::cas::{is_binary_or_non_utf8, is_ignored_dir_path, is_sensitive_path, CasStore};
 use cw_core::config::{CliOverrides, CwConfig};
 use cw_core::db::{
-    checkpoint_truncate_with_retry, forget_by_path, forget_since, init_db, normalize_rel_path,
-    open_db, record_file_revision, register_workspace, search_memory, NewFileRevision,
+    checkpoint_truncate_with_retry, forget_by_path, forget_since, init_db, open_db,
+    record_file_revision, register_workspace, search_memory, NewFileRevision,
 };
+#[cfg(windows)]
+use cw_core::db::normalize_rel_path;
 use cw_core::redactor::SecretRedactor;
 use rusqlite::params;
 use tempfile::tempdir;

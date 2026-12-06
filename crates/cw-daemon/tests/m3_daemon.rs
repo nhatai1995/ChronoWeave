@@ -153,8 +153,10 @@ async fn live_daemon_sddl_singleton_watcher_cmd_reconcile_and_stop() {
         let sid = cw_daemon::security::current_user_sid_string().unwrap();
         let endpoint = pipe_full_path(data.path());
         let sddl = cw_daemon::security::query_pipe_sddl_for_path(&endpoint).unwrap();
+        let owner_and_dacl_ok = (sddl.contains(&format!("O:{sid}")) && sddl.contains(&sid))
+            || (sid.ends_with("-500") && sddl.contains("O:LA") && sddl.contains(";;;LA)"));
         assert!(
-            sddl.contains(&format!("O:{sid}")) && sddl.contains(&sid),
+            owner_and_dacl_ok,
             "expected pipe SDDL `{sddl}` to restrict owner & DACL to current user SID `{sid}`"
         );
         assert!(

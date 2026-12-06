@@ -1,4 +1,5 @@
 use std::fs;
+#[cfg(windows)]
 use std::process::Command;
 use std::time::Instant;
 
@@ -11,9 +12,11 @@ use cw_core::db::{
 };
 use cw_core::extractor::extract_errors;
 use cw_core::git::{current_branch, find_git_root, resolve_safe_workspace_rel_path};
+#[cfg(windows)]
+use cw_core::graph::capture_file_revision;
 use cw_core::graph::{
-    capture_file_revision, normalize_command_fingerprint, record_command_run,
-    record_command_run_with_status, NewCommandRun,
+    normalize_command_fingerprint, record_command_run, record_command_run_with_status,
+    NewCommandRun,
 };
 use cw_core::redactor::SecretRedactor;
 use rusqlite::params;
