@@ -188,6 +188,12 @@ async fn live_daemon_sddl_singleton_watcher_cmd_reconcile_and_stop() {
     }
     assert!(offline_captured, "daemon startup failed to reconcile offline_before_boot.rs");
 
+    // N8: live watcher must ignore files inside an un-slashed `.gitignore` directory rule (`gencode`).
+    fs::write(repo.path().join(".gitignore"), "gencode\n").unwrap();
+    fs::create_dir_all(repo.path().join("gencode")).unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    fs::write(repo.path().join("gencode/z.txt"), "generated code\n").unwrap();
+
     // Live file watcher: write a normal file + a sensitive denylist file (.env.prod).
     fs::write(
         repo.path().join("src/manual_notepad.rs"),
@@ -196,8 +202,18 @@ async fn live_daemon_sddl_singleton_watcher_cmd_reconcile_and_stop() {
     .unwrap();
     fs::write(repo.path().join(".env.prod"), "SECRET=super_hidden_value\n").unwrap();
 
+    // N5 batch burst: write 40 files simultaneously and confirm quick batched ingestion.
+    fs::create_dir_all(repo.path().join("src/burst")).unwrap();
+    for i in 0..40 {
+        fs::write(
+            repo.path().join(format!("src/burst/f_{i}.rs")),
+            format!("pub fn f_{i}() -> i32 {{ {i} }}\n"),
+        )
+        .unwrap();
+    }
+
     let mut manual_captured = false;
-    for _ in 0..35 {
+    for _ in 0..45 {
         let conn = open_db(&db_path).unwrap();
         let cnt: i64 = conn
             .query_row(
@@ -206,13 +222,20 @@ async fn live_daemon_sddl_singleton_watcher_cmd_reconcile_and_stop() {
                 |r| r.get(0),
             )
             .unwrap();
-        if cnt > 0 {
+        let burst_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM file_revisions WHERE rel_path LIKE 'src/burst/%' AND source = 'daemon'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if cnt > 0 && burst_cnt >= 40 {
             manual_captured = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(manual_captured, "watcher did not capture src/manual_notepad.rs");
+    assert!(manual_captured, "watcher did not capture src/manual_notepad.rs + burst files");
 
     {
         let conn = open_db(&db_path).unwrap();
@@ -224,10 +247,38 @@ async fn live_daemon_sddl_singleton_watcher_cmd_reconcile_and_stop() {
             )
             .unwrap();
         assert_eq!(secret_cnt, 0, ".env.prod must never enter file_revisions");
+        let gen_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM file_revisions WHERE rel_path LIKE 'gencode/%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(gen_cnt, 0, "gencode/z.txt must be ignored by N8 gitignore dir rule");
+    }
+
+    // Two quick identical empty-output commands within 2s must BOTH be recorded.
+    let cwd_str = repo.path().to_string_lossy().into_owned();
+    for offset in [0i64, 150] {
+        let r = send_pipe(
+            data.path(),
+            &DaemonRequest::ShellCmdEnd {
+                cwd: cwd_str.clone(),
+                command: "git status".to_string(),
+                shell_session_id: Some("ps-test-empty".to_string()),
+                exit_code: Some(0),
+                ok: Some(true),
+                started_at: None,
+                ended_at: Some(1_780_000_005_000 + offset),
+                duration_ms: Some(10),
+                output: None,
+            },
+        )
+        .unwrap();
+        assert!(r.ok && r.message == "recorded", "unexpected empty cmd resp: {r:?}");
     }
 
     // ShellCmdStart -> edit -> immediate ShellCmdEnd must flush edit BEFORE command seq.
-    let cwd_str = repo.path().to_string_lossy().into_owned();
     let start_resp = send_pipe(
         data.path(),
         &DaemonRequest::ShellCmdStart {

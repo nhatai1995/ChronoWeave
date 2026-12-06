@@ -66,14 +66,20 @@ pub fn bind_pipe_listener(pipe_path: &str) -> io::Result<BoundPipeListener> {
             pipe_path: pipe_path.to_string(),
             initial_server,
         }),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(5) => {
+            warn!(
+                pipe = %pipe_path,
+                err = %e,
+                "named pipe singleton bind returned ACCESS_DENIED (existing daemon or squatted pipe holds the endpoint)"
+            );
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "daemon pipe access denied at {pipe_path} (held by another principal or elevated process): {e}"
+                ),
+            ))
+        }
         Err(e) if is_pipe_already_running(&e) => {
-            if e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(5) {
-                warn!(
-                    pipe = %pipe_path,
-                    err = %e,
-                    "named pipe singleton bind returned ACCESS_DENIED (existing daemon or squatted pipe holds the endpoint)"
-                );
-            }
             Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!("daemon pipe already active at {pipe_path}: {e}"),
@@ -169,10 +175,8 @@ async fn create_next_instance_with_retry(
 
 #[cfg(windows)]
 fn is_pipe_already_running(err: &io::Error) -> bool {
-    matches!(
-        err.kind(),
-        io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
-    ) || matches!(err.raw_os_error(), Some(5 | 183 | 231))
+    matches!(err.kind(), io::ErrorKind::AlreadyExists)
+        || matches!(err.raw_os_error(), Some(183 | 231))
 }
 
 #[cfg(not(windows))]
@@ -351,12 +355,13 @@ async fn dispatch_request(req: DaemonRequest, ctx: &PipeContext) -> DaemonRespon
                 Ok(rep) => make_resp(
                     true,
                     format!(
-                        "gc complete: expired_rev={}, expired_cmd={}, quota_evicted={}, blobs_deleted={}, bytes_after={}",
+                        "gc complete: expired_rev={}, expired_cmd={}, quota_evicted={}, blobs_deleted={}, bytes_after={}, corrupt_checkpoints={}",
                         rep.expired_revisions,
                         rep.expired_commands,
                         rep.quota_evicted_revisions,
                         rep.deleted_blobs,
-                        rep.total_bytes_after
+                        rep.total_bytes_after,
+                        rep.corrupt_checkpoints
                     ),
                     watched(),
                     uptime_secs,
@@ -416,10 +421,6 @@ async fn dispatch_request(req: DaemonRequest, ctx: &PipeContext) -> DaemonRespon
             }
         }
         DaemonRequest::Stop => {
-            if let Ok(mut w) = ctx.watcher.lock() {
-                w.force_flush(None, &ctx.writer);
-            }
-            ctx.writer.flush_barrier().await;
             let _ = ctx.shutdown_tx.send(true);
             make_resp(true, "stopping", watched(), uptime_secs)
         }

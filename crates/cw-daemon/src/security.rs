@@ -50,7 +50,7 @@ fn current_user_and_appcontainer_sids() -> io::Result<(String, Option<String>)> 
         return Err(io::Error::other("GetTokenInformation returned zero size"));
     }
 
-    let mut buf = vec![0u8; needed as usize];
+    let mut buf = vec![0u64; (needed as usize).div_ceil(std::mem::size_of::<u64>())];
     let ok2 = unsafe {
         GetTokenInformation(
             token,
@@ -85,7 +85,7 @@ fn query_appcontainer_sid_string(token: HANDLE) -> Option<String> {
     if needed < std::mem::size_of::<TOKEN_APPCONTAINER_INFORMATION>() as u32 {
         return None;
     }
-    let mut buf = vec![0u8; needed as usize];
+    let mut buf = vec![0u64; (needed as usize).div_ceil(std::mem::size_of::<u64>())];
     let ok = unsafe {
         GetTokenInformation(
             token,

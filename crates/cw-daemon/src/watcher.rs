@@ -184,12 +184,14 @@ impl WatcherManager {
 
         for ws in self.workspaces.values_mut() {
             for rel in ws.debouncer.drain_ready(now) {
-                writer.send_file_changed(
+                if !writer.send_file_changed(
                     ws.id,
                     ws.root.clone(),
                     rel.to_string_lossy().replace('\\', "/"),
                     now_ms,
-                );
+                ) {
+                    ws.pending_rescan = true;
+                }
             }
 
             if ws.branch_dirty {
@@ -237,12 +239,14 @@ impl WatcherManager {
                 }
             }
             for rel in ws.debouncer.flush() {
-                writer.send_file_changed(
+                if !writer.send_file_changed(
                     ws.id,
                     ws.root.clone(),
                     rel.to_string_lossy().replace('\\', "/"),
                     now_ms,
-                );
+                ) {
+                    ws.pending_rescan = true;
+                }
             }
             if ws.branch_dirty {
                 ws.branch_dirty = false;

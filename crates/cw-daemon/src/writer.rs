@@ -1,17 +1,20 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use cw_core::cas::CasStore;
 use cw_core::config::CwConfig;
 use cw_core::db::{checkpoint_truncate_with_retry, init_db, open_db_with_timeout};
 use cw_core::gc::{run_gc, GcReport};
-use cw_core::git::{current_branch, find_git_root, normalize_path};
+use cw_core::git::{current_branch, find_git_root, normalize_path, read_cwignore};
 use cw_core::graph::{
-    capture_file_revision, find_workspace, list_workspaces, reconcile_workspace_offline_changes,
-    record_command_run_with_status, update_workspace_branch, upsert_session, NewCommandRun,
-    WorkspaceInfo,
+    capture_file_revisions_batch, find_workspace, list_workspaces,
+    reconcile_workspace_offline_changes, record_command_run_with_status, update_workspace_branch,
+    upsert_session, BatchFileItem, NewCommandRun, WorkspaceInfo,
 };
 use cw_core::redactor::SecretRedactor;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -22,7 +25,7 @@ const WRITER_CHANNEL_CAP: usize = 4096;
 const FILE_BATCH_MAX: usize = 64;
 
 #[derive(Debug)]
-pub enum WriterCmd {
+enum FileEvent {
     FileChanged {
         workspace_id: i64,
         workspace_root: PathBuf,
@@ -33,6 +36,10 @@ pub enum WriterCmd {
         workspace_id: i64,
         workspace_root: PathBuf,
     },
+}
+
+#[derive(Debug)]
+enum CtrlCmd {
     ReconcileWorkspace {
         workspace_id: i64,
         workspace_root: PathBuf,
@@ -67,17 +74,27 @@ pub enum WriterCmd {
     },
 }
 
-/// Asynchronous handle to the single dedicated bounded SQLite Writer Actor thread.
+/// Asynchronous handle to the dedicated SQLite Writer Actor thread.
+/// File events flow through a bounded queue (`4096`), while control/shell commands and priority
+/// shutdown use a separate unbounded wakeable channel so async callers never block Tokio workers.
 #[derive(Clone, Debug)]
 pub struct WriterHandle {
-    tx: SyncSender<WriterCmd>,
+    file_tx: SyncSender<FileEvent>,
+    ctrl_tx: Sender<CtrlCmd>,
+    shutdown_flag: Arc<AtomicBool>,
+    wake: Arc<(Mutex<()>, Condvar)>,
 }
 
 impl WriterHandle {
     pub fn spawn(data_dir: PathBuf, cfg: CwConfig) -> Result<Self, String> {
-        let (tx, rx) = mpsc::sync_channel::<WriterCmd>(WRITER_CHANNEL_CAP);
+        let (file_tx, file_rx) = mpsc::sync_channel::<FileEvent>(WRITER_CHANNEL_CAP);
+        let (ctrl_tx, ctrl_rx) = mpsc::channel::<CtrlCmd>();
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new((Mutex::new(()), Condvar::new()));
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
+        let flag_cl = Arc::clone(&shutdown_flag);
+        let wake_cl = Arc::clone(&wake);
         thread::Builder::new()
             .name("cw-sqlite-writer".to_string())
             .spawn(move || {
@@ -96,7 +113,7 @@ impl WriterHandle {
                 let cas = CasStore::new(data_dir.join("objects"), cfg.max_file_bytes);
                 let _ = init_tx.send(Ok(()));
 
-                actor_loop(&mut conn, &cas, &cfg, rx);
+                actor_loop(&mut conn, &cas, &cfg, file_rx, ctrl_rx, flag_cl, wake_cl);
             })
             .map_err(|e| format!("failed spawning writer thread: {e}"))?;
 
@@ -104,7 +121,16 @@ impl WriterHandle {
             .recv()
             .map_err(|_| "writer thread exited during startup".to_string())??;
 
-        Ok(Self { tx })
+        Ok(Self {
+            file_tx,
+            ctrl_tx,
+            shutdown_flag,
+            wake,
+        })
+    }
+
+    fn notify_actor(&self) {
+        self.wake.1.notify_one();
     }
 
     pub fn send_file_changed(
@@ -113,26 +139,39 @@ impl WriterHandle {
         workspace_root: PathBuf,
         rel_path: String,
         now_ms: i64,
-    ) {
-        match self.tx.try_send(WriterCmd::FileChanged {
+    ) -> bool {
+        match self.file_tx.try_send(FileEvent::FileChanged {
             workspace_id,
             workspace_root,
             rel_path,
             now_ms,
         }) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
-                warn!(ws = workspace_id, "writer channel full; dropping burst file event (will catch up via reconcile)");
+            Ok(()) => {
+                self.notify_actor();
+                true
             }
-            Err(TrySendError::Disconnected(_)) => {}
+            Err(TrySendError::Full(_)) => {
+                warn!(
+                    ws = workspace_id,
+                    "writer channel full; scheduling workspace rescan to catch up"
+                );
+                false
+            }
+            Err(TrySendError::Disconnected(_)) => true,
         }
     }
 
     pub fn send_branch_changed(&self, workspace_id: i64, workspace_root: PathBuf) {
-        let _ = self.tx.try_send(WriterCmd::BranchChanged {
-            workspace_id,
-            workspace_root,
-        });
+        if self
+            .file_tx
+            .try_send(FileEvent::BranchChanged {
+                workspace_id,
+                workspace_root,
+            })
+            .is_ok()
+        {
+            self.notify_actor();
+        }
     }
 
     pub async fn reconcile_workspace(
@@ -142,14 +181,15 @@ impl WriterHandle {
         now_ms: i64,
     ) -> Result<usize, String> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(WriterCmd::ReconcileWorkspace {
+        self.ctrl_tx
+            .send(CtrlCmd::ReconcileWorkspace {
                 workspace_id,
                 workspace_root,
                 now_ms,
                 reply,
             })
             .map_err(|_| "writer thread stopped".to_string())?;
+        self.notify_actor();
         rx.await.map_err(|_| "writer dropped reply".to_string())?
     }
 
@@ -168,8 +208,8 @@ impl WriterHandle {
         now_ms: i64,
     ) -> Result<bool, String> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(WriterCmd::ShellCmdEnd {
+        self.ctrl_tx
+            .send(CtrlCmd::ShellCmdEnd {
                 cwd,
                 command,
                 shell_session_id,
@@ -183,36 +223,53 @@ impl WriterHandle {
                 reply,
             })
             .map_err(|_| "writer thread stopped".to_string())?;
+        self.notify_actor();
         rx.await.map_err(|_| "writer dropped reply".to_string())?
     }
 
     pub async fn run_gc(&self, now_ms: i64) -> Result<GcReport, String> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(WriterCmd::RunGc { now_ms, reply })
+        self.ctrl_tx
+            .send(CtrlCmd::RunGc { now_ms, reply })
             .map_err(|_| "writer thread stopped".to_string())?;
+        self.notify_actor();
         rx.await.map_err(|_| "writer dropped reply".to_string())?
     }
 
     pub async fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>, String> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(WriterCmd::ListWorkspaces { reply })
+        self.ctrl_tx
+            .send(CtrlCmd::ListWorkspaces { reply })
             .map_err(|_| "writer thread stopped".to_string())?;
+        self.notify_actor();
         rx.await.map_err(|_| "writer dropped reply".to_string())?
     }
 
     pub async fn flush_barrier(&self) {
         let (reply, rx) = oneshot::channel();
-        if self.tx.send(WriterCmd::FlushBarrier { reply }).is_ok() {
+        if self.ctrl_tx.send(CtrlCmd::FlushBarrier { reply }).is_ok() {
+            self.notify_actor();
             let _ = rx.await;
         }
     }
 
     pub async fn shutdown(&self) {
+        self.shutdown_flag.store(true, Ordering::Release);
         let (reply, rx) = oneshot::channel();
-        if self.tx.send(WriterCmd::Shutdown { reply }).is_ok() {
+        if self.ctrl_tx.send(CtrlCmd::Shutdown { reply }).is_ok() {
+            self.wake.1.notify_all();
             let _ = rx.await;
+        }
+    }
+}
+
+fn finish_shutdown(conn: &mut Connection, ctrl_rx: &Receiver<CtrlCmd>) {
+    if let Err(e) = checkpoint_truncate_with_retry(conn) {
+        error!(err = %e, "shutdown checkpoint failed");
+    }
+    while let Ok(cmd) = ctrl_rx.try_recv() {
+        if let CtrlCmd::Shutdown { reply } = cmd {
+            let _ = reply.send(());
         }
     }
 }
@@ -221,173 +278,286 @@ fn actor_loop(
     conn: &mut Connection,
     cas: &CasStore,
     cfg: &CwConfig,
-    rx: mpsc::Receiver<WriterCmd>,
+    file_rx: Receiver<FileEvent>,
+    ctrl_rx: Receiver<CtrlCmd>,
+    shutdown_flag: Arc<AtomicBool>,
+    wake: Arc<(Mutex<()>, Condvar)>,
 ) {
-    let mut deferred: Option<WriterCmd> = None;
+    let mut cwignore_cache: HashMap<i64, Vec<String>> = HashMap::new();
+    let mut paused_cache: HashMap<i64, bool> = HashMap::new();
 
     loop {
-        let cmd = match deferred.take() {
-            Some(c) => c,
-            None => match rx.recv() {
-                Ok(c) => c,
-                Err(_) => break,
-            },
-        };
+        if shutdown_flag.load(Ordering::Acquire) {
+            finish_shutdown(conn, &ctrl_rx);
+            break;
+        }
 
-        match cmd {
-            WriterCmd::FileChanged {
+        let mut did_work = false;
+        let mut ctrl_disconnected = false;
+
+        // 1. Always prioritize control/shell commands ahead of burst file events.
+        loop {
+            if shutdown_flag.load(Ordering::Acquire) {
+                finish_shutdown(conn, &ctrl_rx);
+                return;
+            }
+            match ctrl_rx.try_recv() {
+                Ok(cmd) => {
+                    did_work = true;
+                    match cmd {
+                        CtrlCmd::ReconcileWorkspace {
+                            workspace_id,
+                            workspace_root,
+                            now_ms,
+                            reply,
+                        } => {
+                            while !shutdown_flag.load(Ordering::Acquire)
+                                && drain_and_process_file_batch(
+                                    conn,
+                                    cas,
+                                    &file_rx,
+                                    &shutdown_flag,
+                                    &mut cwignore_cache,
+                                    &mut paused_cache,
+                                )
+                            {}
+                            // Refresh cached paused/ignore state on explicit reconcile.
+                            paused_cache.remove(&workspace_id);
+                            cwignore_cache.insert(workspace_id, read_cwignore(&workspace_root));
+                            let res = if is_workspace_paused(conn, workspace_id) {
+                                paused_cache.insert(workspace_id, true);
+                                Ok(0)
+                            } else {
+                                paused_cache.insert(workspace_id, false);
+                                let branch = current_branch(&workspace_root);
+                                let _ = update_workspace_branch(
+                                    conn,
+                                    workspace_id,
+                                    branch.as_deref(),
+                                );
+                                reconcile_workspace_offline_changes(
+                                    conn,
+                                    cas,
+                                    workspace_id,
+                                    &workspace_root,
+                                    now_ms,
+                                )
+                                .map_err(|e| e.to_string())
+                            };
+                            let _ = reply.send(res);
+                        }
+                        CtrlCmd::ShellCmdEnd {
+                            cwd,
+                            command,
+                            shell_session_id,
+                            exit_code,
+                            ok,
+                            started_at,
+                            ended_at,
+                            duration_ms,
+                            output,
+                            now_ms,
+                            reply,
+                        } => {
+                            while !shutdown_flag.load(Ordering::Acquire)
+                                && drain_and_process_file_batch(
+                                    conn,
+                                    cas,
+                                    &file_rx,
+                                    &shutdown_flag,
+                                    &mut cwignore_cache,
+                                    &mut paused_cache,
+                                )
+                            {}
+                            let res = handle_shell_cmd_end(
+                                conn,
+                                &cwd,
+                                &command,
+                                shell_session_id.as_deref(),
+                                exit_code,
+                                ok,
+                                started_at,
+                                ended_at,
+                                duration_ms,
+                                output.as_deref(),
+                                now_ms,
+                            );
+                            let _ = reply.send(res);
+                        }
+                        CtrlCmd::RunGc { now_ms, reply } => {
+                            let res = run_gc(conn, cas, cfg, now_ms).map_err(|e| e.to_string());
+                            let _ = reply.send(res);
+                        }
+                        CtrlCmd::ListWorkspaces { reply } => {
+                            let res = list_workspaces(conn).map_err(|e| e.to_string());
+                            let _ = reply.send(res);
+                        }
+                        CtrlCmd::FlushBarrier { reply } => {
+                            // Drain any already-queued file events before acknowledging barrier.
+                            while !shutdown_flag.load(Ordering::Acquire) {
+                                let drained = drain_and_process_file_batch(
+                                    conn,
+                                    cas,
+                                    &file_rx,
+                                    &shutdown_flag,
+                                    &mut cwignore_cache,
+                                    &mut paused_cache,
+                                );
+                                if !drained {
+                                    break;
+                                }
+                            }
+                            let _ = reply.send(());
+                        }
+                        CtrlCmd::Shutdown { reply } => {
+                            if let Err(e) = checkpoint_truncate_with_retry(conn) {
+                                error!(err = %e, "shutdown checkpoint failed");
+                            }
+                            let _ = reply.send(());
+                            return;
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    ctrl_disconnected = true;
+                    break;
+                }
+            }
+        }
+
+        if !shutdown_flag.load(Ordering::Acquire) {
+            if drain_and_process_file_batch(
+                conn,
+                cas,
+                &file_rx,
+                &shutdown_flag,
+                &mut cwignore_cache,
+                &mut paused_cache,
+            ) {
+                did_work = true;
+            }
+        } else {
+            finish_shutdown(conn, &ctrl_rx);
+            break;
+        }
+
+        if ctrl_disconnected && !did_work {
+            break;
+        }
+
+        if !did_work {
+            let guard = wake.0.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = wake.1.wait_timeout(guard, Duration::from_millis(100));
+        }
+    }
+}
+
+fn drain_and_process_file_batch(
+    conn: &mut Connection,
+    cas: &CasStore,
+    file_rx: &Receiver<FileEvent>,
+    shutdown_flag: &AtomicBool,
+    cwignore_cache: &mut HashMap<i64, Vec<String>>,
+    paused_cache: &mut HashMap<i64, bool>,
+) -> bool {
+    let mut file_events: Vec<(i64, PathBuf, String, i64)> = Vec::new();
+    let mut branch_updates: HashMap<i64, PathBuf> = HashMap::new();
+    let mut count = 0usize;
+
+    while count < FILE_BATCH_MAX && !shutdown_flag.load(Ordering::Acquire) {
+        match file_rx.try_recv() {
+            Ok(FileEvent::FileChanged {
                 workspace_id,
                 workspace_root,
                 rel_path,
                 now_ms,
-            } => {
-                let mut batch = Vec::with_capacity(FILE_BATCH_MAX);
-                batch.push((workspace_id, workspace_root, rel_path, now_ms));
-
-                while batch.len() < FILE_BATCH_MAX {
-                    match rx.try_recv() {
-                        Ok(WriterCmd::FileChanged {
-                            workspace_id,
-                            workspace_root,
-                            rel_path,
-                            now_ms,
-                        }) => {
-                            batch.push((workspace_id, workspace_root, rel_path, now_ms));
-                        }
-                        Ok(other) => {
-                            deferred = Some(other);
-                            break;
-                        }
-                        Err(_) => break,
-                    }
-                }
-
-                process_file_batch(conn, cas, batch);
+            }) => {
+                file_events.push((workspace_id, workspace_root, rel_path, now_ms));
+                count += 1;
             }
-            WriterCmd::BranchChanged {
+            Ok(FileEvent::BranchChanged {
                 workspace_id,
                 workspace_root,
-            } => {
-                let branch = current_branch(&workspace_root);
-                if let Err(e) = update_workspace_branch(conn, workspace_id, branch.as_deref()) {
-                    warn!(ws = workspace_id, err = %e, "branch update failed");
-                }
+            }) => {
+                branch_updates.insert(workspace_id, workspace_root);
+                count += 1;
             }
-            WriterCmd::ReconcileWorkspace {
-                workspace_id,
-                workspace_root,
-                now_ms,
-                reply,
-            } => {
-                let res = if is_workspace_paused(conn, workspace_id) {
-                    Ok(0)
-                } else {
-                    let branch = current_branch(&workspace_root);
-                    let _ = update_workspace_branch(conn, workspace_id, branch.as_deref());
-                    reconcile_workspace_offline_changes(
-                        conn,
-                        cas,
-                        workspace_id,
-                        &workspace_root,
-                        now_ms,
-                    )
-                    .map_err(|e| e.to_string())
-                };
-                let _ = reply.send(res);
-            }
-            WriterCmd::ShellCmdEnd {
-                cwd,
-                command,
-                shell_session_id,
-                exit_code,
-                ok,
-                started_at,
-                ended_at,
-                duration_ms,
-                output,
-                now_ms,
-                reply,
-            } => {
-                let res = handle_shell_cmd_end(
-                    conn,
-                    &cwd,
-                    &command,
-                    shell_session_id.as_deref(),
-                    exit_code,
-                    ok,
-                    started_at,
-                    ended_at,
-                    duration_ms,
-                    output.as_deref(),
-                    now_ms,
-                );
-                let _ = reply.send(res);
-            }
-            WriterCmd::RunGc { now_ms, reply } => {
-                let res = run_gc(conn, cas, cfg, now_ms).map_err(|e| e.to_string());
-                let _ = reply.send(res);
-            }
-            WriterCmd::ListWorkspaces { reply } => {
-                let res = list_workspaces(conn).map_err(|e| e.to_string());
-                let _ = reply.send(res);
-            }
-            WriterCmd::FlushBarrier { reply } => {
-                let _ = reply.send(());
-            }
-            WriterCmd::Shutdown { reply } => {
-                if let Err(e) = checkpoint_truncate_with_retry(conn) {
-                    error!(err = %e, "shutdown checkpoint failed");
-                }
-                let _ = reply.send(());
-                break;
-            }
+            Err(_) => break,
         }
     }
+
+    if count == 0 {
+        return false;
+    }
+
+    for (ws_id, ws_root) in branch_updates {
+        let branch = current_branch(&ws_root);
+        if let Err(e) = update_workspace_branch(conn, ws_id, branch.as_deref()) {
+            warn!(ws = ws_id, err = %e, "branch update failed");
+        }
+    }
+
+    if !file_events.is_empty() && !shutdown_flag.load(Ordering::Acquire) {
+        process_file_batch(conn, cas, file_events, cwignore_cache, paused_cache);
+    }
+    true
 }
 
 fn process_file_batch(
     conn: &mut Connection,
     cas: &CasStore,
     batch: Vec<(i64, PathBuf, String, i64)>,
+    cwignore_cache: &mut HashMap<i64, Vec<String>>,
+    paused_cache: &mut HashMap<i64, bool>,
 ) {
-    let mut paused_cache: HashMap<i64, bool> = HashMap::new();
-    let mut seen = HashSet::new();
-    let mut unique = Vec::with_capacity(batch.len());
-
-    // Keep last occurrence per (ws_id, rel_path) within this burst.
-    for item in batch.into_iter().rev() {
-        let key = (item.0, item.2.clone());
-        if seen.insert(key) {
-            unique.push(item);
+    // Group unique latest file events per workspace using deterministic ordering.
+    let mut grouped: BTreeMap<i64, (PathBuf, HashMap<String, i64>)> = BTreeMap::new();
+    for (ws_id, ws_root, rel_path, now_ms) in batch {
+        if rel_path.eq_ignore_ascii_case(".cwignore") {
+            cwignore_cache.insert(ws_id, read_cwignore(&ws_root));
         }
+        let entry = grouped
+            .entry(ws_id)
+            .or_insert_with(|| (ws_root, HashMap::new()));
+        entry
+            .1
+            .entry(rel_path)
+            .and_modify(|ts| *ts = (*ts).max(now_ms))
+            .or_insert(now_ms);
     }
-    unique.reverse();
 
-    for (ws_id, ws_root, rel_path, now_ms) in unique {
+    // Refresh paused cache once per batch run for accuracy after `cw pause/resume`.
+    paused_cache.clear();
+
+    for (ws_id, (ws_root, paths_map)) in grouped {
         let paused = *paused_cache
             .entry(ws_id)
             .or_insert_with(|| is_workspace_paused(conn, ws_id));
         if paused {
             continue;
         }
-        match capture_file_revision(
-            conn,
-            cas,
-            ws_id,
-            &ws_root,
-            None,
-            "daemon",
-            None,
-            &rel_path,
-            None,
-            now_ms,
-        ) {
-            Ok(Some(rev)) => {
-                debug!(ws = ws_id, rel = %rel_path, seq = rev.seq, "daemon captured file revision");
+        let cwignore = cwignore_cache
+            .entry(ws_id)
+            .or_insert_with(|| read_cwignore(&ws_root));
+        let items: Vec<BatchFileItem> = paths_map
+            .into_iter()
+            .map(|(rel_path, now_ms)| BatchFileItem { rel_path, now_ms })
+            .collect();
+
+        match capture_file_revisions_batch(conn, cas, ws_id, &ws_root, "daemon", &items, cwignore) {
+            Ok(revs) => {
+                for (rel_path, rev) in revs {
+                    debug!(
+                        ws = ws_id,
+                        rel = %rel_path,
+                        seq = rev.seq,
+                        "daemon captured batched file revision"
+                    );
+                }
             }
-            Ok(None) => {}
             Err(e) => {
-                warn!(ws = ws_id, rel = %rel_path, err = %e, "daemon file capture failed");
+                warn!(ws = ws_id, err = %e, "daemon batch file capture failed");
             }
         }
     }
@@ -454,12 +624,11 @@ fn handle_shell_cmd_end(
         let within_window = prev_end
             .map(|pe| (ts_end - pe).abs() <= 2000)
             .unwrap_or(false);
-        let incoming_empty = output.unwrap_or("").trim().is_empty();
+        let incoming_has_output = !output.unwrap_or("").trim().is_empty();
         let prev_has_output = prev_excerpt.is_some_and(|s| !s.trim().is_empty());
-        if within_window
-            && prev_cmd == cmd_redacted
-            && (incoming_empty || !prev_has_output)
-        {
+        // Only suppress when one event has output (wrapper) and the companion prompt-hook event
+        // is empty (never suppress two consecutive quick empty-output commands).
+        if within_window && prev_cmd == cmd_redacted && (prev_has_output != incoming_has_output) {
             return Ok(false);
         }
     }

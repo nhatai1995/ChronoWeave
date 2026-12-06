@@ -74,6 +74,7 @@ async fn main() {
         eprintln!(
             "error: chronoweave-daemon refuses to run elevated (would lock out normal user shells). Start from a standard terminal or set CW_ALLOW_ELEVATED_DAEMON=1."
         );
+        drop(_guard);
         std::process::exit(1);
     }
 
@@ -83,8 +84,14 @@ async fn main() {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             info!(reason = %e, "chronoweave-daemon singleton already active; exiting cleanly");
         }
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            error!(err = %e, "chronoweave-daemon named pipe permission denied");
+            drop(_guard);
+            std::process::exit(1);
+        }
         Err(e) => {
             error!(err = %e, "chronoweave-daemon exited with error");
+            drop(_guard);
             std::process::exit(1);
         }
     }

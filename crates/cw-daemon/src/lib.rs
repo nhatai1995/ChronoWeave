@@ -122,10 +122,6 @@ pub async fn run_daemon_with_shutdown(
     let _ = shutdown_tx.send(true);
     let _ = (&mut pipe_handle).await;
 
-    if let Ok(mut w) = watcher.lock() {
-        w.force_flush(None, &writer);
-    }
-    writer.flush_barrier().await;
     writer.shutdown().await;
     info!(pipe = %pipe_path, "chronoweave-daemon stopped cleanly");
 
