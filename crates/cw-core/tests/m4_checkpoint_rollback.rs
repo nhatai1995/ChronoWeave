@@ -679,10 +679,15 @@ fn r2_batch_head_baselines_spaces_mixed_case_unicode_and_autocrlf() {
         assert!(out.status.success());
     }
 
+    let notes_query = if cfg!(windows) {
+        "my notes.md"
+    } else {
+        "My Notes.md"
+    };
     let queries = vec![
         "a".to_string(),
         "a b".to_string(),
-        "my notes.md".to_string(),
+        notes_query.to_string(),
         "café.txt".to_string(),
         "untracked with space.txt".to_string(),
     ];
