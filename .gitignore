@@ -4,6 +4,8 @@
 *.db-shm
 .claude/settings.local.json
 .agents/hooks.json
+.mcp.json
+.mcp.json.bak
 fixtures/hook_probes/
 eval/m0/runs/
 eval/m0_real/work/
