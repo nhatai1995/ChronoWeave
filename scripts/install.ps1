@@ -44,6 +44,22 @@ param(
         }
     }
 
+    function Invoke-NativeQuiet {
+        param(
+            [string]$Exe,
+            [string[]]$Arguments
+        )
+        $prevErr = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $out = & $Exe @Arguments 2>$null
+            $code = $LASTEXITCODE
+            return @{ Output = $out; ExitCode = $code }
+        } finally {
+            $ErrorActionPreference = $prevErr
+        }
+    }
+
     $Target = "x86_64-pc-windows-msvc"
     $ResolvedVersion = $Version
 
@@ -142,8 +158,8 @@ param(
         $ExistingCw = Join-Path $InstallDir "cw.exe"
         if (Test-Path $ExistingCw) {
             try {
-                $statusOut = & $ExistingCw daemon status 2>$null
-                if (($statusOut -join "`n") -match '(?m)^status=running\b') {
+                $statusRes = Invoke-NativeQuiet -Exe $ExistingCw -Arguments @("daemon", "status")
+                if (($statusRes.Output -join "`n") -match '(?m)^status=running\b') {
                     $WasDaemonRunning = $true
                 }
             } catch {
@@ -151,7 +167,7 @@ param(
             }
             if ($WasDaemonRunning) {
                 try {
-                    & $ExistingCw daemon stop 2>$null | Out-Null
+                    $null = Invoke-NativeQuiet -Exe $ExistingCw -Arguments @("daemon", "stop")
                 } catch {
                     # Best-effort stop before upgrading binaries.
                 }
@@ -207,7 +223,7 @@ param(
             }
             if ($WasDaemonRunning -and (Test-Path $ExistingCw)) {
                 try {
-                    & $ExistingCw daemon start 2>$null | Out-Null
+                    $null = Invoke-NativeQuiet -Exe $ExistingCw -Arguments @("daemon", "start")
                 } catch {
                     # Best-effort restore of previous daemon state.
                 }
@@ -247,8 +263,8 @@ param(
 
         if ($WasDaemonRunning) {
             try {
-                & (Join-Path $InstallDir "cw.exe") daemon start 2>$null | Out-Null
-                if ($LASTEXITCODE -eq 0) {
+                $startRes = Invoke-NativeQuiet -Exe (Join-Path $InstallDir "cw.exe") -Arguments @("daemon", "start")
+                if ($startRes.ExitCode -eq 0) {
                     Write-Output "Restarted ChronoWeave background daemon."
                 } else {
                     Write-Warning "Daemon was stopped for upgrade but could not be restarted automatically; run 'cw daemon start'."

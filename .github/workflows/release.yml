@@ -92,6 +92,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Build release binaries
+        shell: bash
         env:
           TARGET: ${{ matrix.target }}
           RUSTFLAGS: ${{ matrix.rustflags }}
