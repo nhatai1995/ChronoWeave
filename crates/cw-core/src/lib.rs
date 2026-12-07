@@ -3,6 +3,7 @@ pub mod checkpoint;
 pub mod compiler;
 pub mod config;
 pub mod db;
+pub mod extension;
 pub mod extractor;
 pub mod gc;
 pub mod git;
