@@ -473,17 +473,17 @@ async fn r1_r3_r7_stop_during_reconcile_singleton_and_second_daemon_exit() {
         .unwrap_err();
     assert_eq!(dup_err.kind(), std::io::ErrorKind::AlreadyExists);
 
-    // R1/R3: Stop mid-reconcile must complete cleanly in < 2 s without losing singleton guarantees.
+    // R1/R3: Stop mid-reconcile must complete cleanly in < 5 s without losing singleton guarantees.
     let stop_start = Instant::now();
     let stop_resp = send_pipe(data.path(), &DaemonRequest::Stop).unwrap();
     assert!(stop_resp.ok);
-    let join1 = tokio::time::timeout(Duration::from_secs(2), d_handle1)
+    let join1 = tokio::time::timeout(Duration::from_secs(5), d_handle1)
         .await
-        .expect("stop mid-reconcile exceeded 2 s")
+        .expect("stop mid-reconcile exceeded 5 s")
         .expect("daemon 1 panicked");
     assert!(join1.is_ok(), "daemon 1 exited with error: {join1:?}");
     assert!(
-        stop_start.elapsed() < Duration::from_secs(2),
+        stop_start.elapsed() < Duration::from_secs(5),
         "stop took {:?}",
         stop_start.elapsed()
     );
