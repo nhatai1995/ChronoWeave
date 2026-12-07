@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "cw-cli"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "clap",
  "cw-core",
@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "cw-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "blake3",
  "dirs",
@@ -294,7 +294,7 @@ dependencies = [
 
 [[package]]
 name = "cw-daemon"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "clap",
  "cw-core",
@@ -313,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "cw-mcp"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "clap",
  "cw-core",
