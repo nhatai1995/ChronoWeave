@@ -334,9 +334,13 @@ fn make_nonce(root: &Path) -> String {
     blake3::hash(seed.as_bytes()).to_hex().to_string()
 }
 
+/// Characters Windows refuses in file names; rejected on every OS so skip counts match across platforms.
+const WINDOWS_INVALID_CHARS: [char; 7] = ['<', '>', '"', '|', '?', '*', '\\'];
+
 /// Git-relative path from history that is safe to materialize (AC-SAFE-08).
 pub fn is_safe_corpus_path(path: &str) -> bool {
-    if path.is_empty() || path.contains(['\0', '\\', ':']) || path.starts_with('/') {
+    let has_bad_char = path.chars().any(|c| c.is_control() || c == ':' || WINDOWS_INVALID_CHARS.contains(&c));
+    if path.is_empty() || has_bad_char || path.starts_with('/') {
         return false;
     }
     path.split('/').all(is_safe_segment)
@@ -347,7 +351,19 @@ fn is_safe_segment(segment: &str) -> bool {
         return false;
     }
     let folded = segment.trim_end_matches(['.', ' ']).to_lowercase();
-    folded != ".git" && !folded.starts_with("git~")
+    folded != ".git" && !folded.starts_with("git~") && !is_windows_device_name(&folded)
+}
+
+/// `nul`, `con.txt`, `com1 .log`… open a device instead of a file on Windows, whatever the extension.
+fn is_windows_device_name(folded_segment: &str) -> bool {
+    let stem = folded_segment.split('.').next().unwrap_or_default().trim_end_matches(' ');
+    if matches!(stem, "con" | "prn" | "aux" | "nul" | "conin$" | "conout$") {
+        return true;
+    }
+    let mut chars = stem.chars();
+    let prefix: String = chars.by_ref().take(3).collect();
+    let digit: Vec<char> = chars.collect();
+    (prefix == "com" || prefix == "lpt") && matches!(digit[..], [d] if d.is_ascii_digit() || "¹²³".contains(d))
 }
 
 /// Environment for every git process (ours and the ones `cw-core` spawns): no inherited
@@ -535,6 +551,20 @@ mod tests {
             assert!(!is_safe_corpus_path(bad), "{bad} should be rejected");
         }
         for good in ["src/main.rs", "dir with space/file.ts", ".gitattributes", ".github/workflows/ci.yml"] {
+            assert!(is_safe_corpus_path(good), "{good} should be accepted");
+        }
+    }
+
+    #[test]
+    fn ac_safe_08_windows_device_names_and_invalid_chars_are_rejected() {
+        let bad = [
+            "NUL", "con", "a/aux.txt", "prn.tar.gz", "src/Com1", "lpt9.log", "COM¹", "conin$", "CONOUT$.txt",
+            "nul .txt", "a/nul./b", "q?.ts", "a<b", "a>b", "a|b", "a\"b", "a*b", "tab\there",
+        ];
+        for path in bad {
+            assert!(!is_safe_corpus_path(path), "{path} should be rejected");
+        }
+        for good in ["console.ts", "nullable.rs", "com10.txt", "lpt.md", "auxiliary/x", "src/connect.ts", "con-fig"] {
             assert!(is_safe_corpus_path(good), "{good} should be accepted");
         }
     }
