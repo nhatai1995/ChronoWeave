@@ -149,7 +149,8 @@ impl Corpus {
         cw_core::git::resolve_safe_workspace_rel_path(root, rel).map(|safe_rel| root.join(safe_rel))
     }
 
-    fn delete_file(&mut self, rel: &str) -> BenchResult<()> {
+    /// Removes a plain file at `rel` (history deletes, finished planted episodes); never follows links.
+    pub fn delete_file(&mut self, rel: &str) -> BenchResult<()> {
         let Some(full) = self.safe_target(rel) else {
             self.skipped.unsafe_path += 1;
             return Ok(());

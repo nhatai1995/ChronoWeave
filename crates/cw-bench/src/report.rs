@@ -64,12 +64,12 @@ impl RunReport {
     pub fn new(meta: RunMeta, replay: ReplayOutcome) -> Self {
         let bytes_per_event = per_event(&replay);
         Self {
-            schema: 2,
+            schema: 3,
             tier: meta.tier,
             seed: meta.seed,
             target_events: meta.target_events,
             wall_seconds: meta.wall_seconds,
-            synthetic_components: vec!["cmd_noise".into(), "simulated_clock".into()],
+            synthetic_components: vec!["cmd_noise".into(), "planted_episodes".into(), "simulated_clock".into()],
             machine: Machine::detect(),
             bytes_per_event,
             replay,
@@ -99,6 +99,8 @@ fn write_atomic(dir: &Path, name: &str, contents: &str) -> BenchResult<()> {
 pub fn write_report(out: &Path, report: &RunReport) -> BenchResult<()> {
     let json = serde_json::to_string_pretty(report).map_err(|e| crate::BenchError::Io(e.into()))?;
     write_atomic(out, "results.json", &json)?;
+    let truth = serde_json::to_string_pretty(&report.replay.ground_truth).map_err(|e| crate::BenchError::Io(e.into()))?;
+    write_atomic(out, "ground_truth.json", &truth)?;
     write_atomic(out, "summary.md", &render_summary(report))
 }
 
@@ -115,11 +117,30 @@ fn render_summary(report: &RunReport) -> String {
     for c in &r.corpora {
         let _ = writeln!(md, "## Corpus `{}`\n", c.corpus);
         let _ = writeln!(md, "Commits replayed: {}/{} — segments: {} — synthetic: {}\n", c.commits_replayed, c.commits_total, c.segments.len(), report.synthetic_components.join(", "));
-        let _ = writeln!(md, "Mix: edit {} · delete {} · cmd {} · no-op {} · sessions {}\n", c.mix.real_edit, c.mix.real_delete, c.mix.cmd_noise, c.mix.unchanged_noop, c.mix.sessions);
+        let _ = writeln!(md, "Mix: edit {} · delete {} · cmd {} · planted {} · no-op {} · sessions {}\n", c.mix.real_edit, c.mix.real_delete, c.mix.cmd_noise, c.mix.planted, c.mix.unchanged_noop, c.mix.sessions);
+        render_quality(&mut md, c);
     }
     render_storage(&mut md, report);
     render_latency(&mut md, r);
     md
+}
+
+fn render_quality(md: &mut String, c: &crate::replay::CorpusOutcome) {
+    let (e, q) = (&c.episodes, &c.quality);
+    let _ = writeln!(md, "### Quality (planted episodes: {}/{} completed, {} skipped)\n", e.completed, e.planned, e.skipped_unrecorded);
+    let _ = writeln!(md, "| Query tier | n | R@1 | R@5 | R@10 | MRR | mean hits |\n|---|---|---|---|---|---|---|");
+    let tiers = [("unique".to_string(), &q.unique), ("generic".to_string(), &q.generic)].into_iter();
+    let ages = q.generic_by_age.iter().map(|a| (format!("generic age {}/5 (1 = oldest)", a.bucket), &a.score));
+    for (name, s) in tiers.chain(ages) {
+        let _ = writeln!(md, "| {name} | {} | {:.2} | {:.2} | {:.2} | {:.2} | {:.1} |", s.queries, s.recall_at_1, s.recall_at_5, s.recall_at_10, s.mrr, s.mean_hits);
+    }
+    let _ = writeln!(md, "\n| Edge | expected | recall | exact | mean precision | extras | miss-by-design ok | unexpected |\n|---|---|---|---|---|---|---|---|");
+    for (relation, s) in &q.edges {
+        let extras: Vec<String> = s.extras.iter().map(|(k, v)| format!("{k} {v}")).collect();
+        let _ = writeln!(md, "| {relation} | {} | {:.2} | {} | {:.2} | {} | {}/{} | {} |", s.expected, s.recall, s.exact, s.mean_precision, extras.join(", "), s.correctly_missed, s.miss_by_design, s.unexpected_hit);
+    }
+    let stolen: Vec<String> = q.fail_resolved_by_other.iter().map(|(k, v)| format!("{k} {v}")).collect();
+    let _ = writeln!(md, "\nPlanted failures resolved by another command first: {}\n", if stolen.is_empty() { "none".to_string() } else { stolen.join(", ") });
 }
 
 fn render_storage(md: &mut String, report: &RunReport) {

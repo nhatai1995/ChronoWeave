@@ -75,10 +75,15 @@ impl SimClock {
         if self.now_ms < self.session_end_ms {
             return false;
         }
+        self.break_session(rng);
+        true
+    }
+
+    /// Ends the current session now: a 1–16 h break, then a new 1–3 h session.
+    pub fn break_session(&mut self, rng: &mut SplitMix64) {
         self.now_ms += rng.range(1, 16) as i64 * HOUR_MS;
         self.session_end_ms = self.now_ms + rng.range(1, 3) as i64 * HOUR_MS;
         self.session_index += 1;
-        true
     }
 }
 

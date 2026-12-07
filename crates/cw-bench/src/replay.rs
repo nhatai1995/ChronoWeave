@@ -14,13 +14,19 @@ use cw_core::graph::NewCommandRun;
 use serde::Serialize;
 
 use crate::corpus::{AppliedCommit, Corpus, SkipCounts};
+use crate::episode::{EpisodeRunner, EpisodeTruth};
 use crate::measure::{OpLatency, StorageSnapshot, DECILES};
 use crate::noise::{self, Runner};
 use crate::probe::{self, ProbeContext};
+use crate::quality::QualityReport;
 use crate::rng::{SimClock, SplitMix64};
 use crate::safety::{self, ScratchDir, ScratchPath};
 use crate::store::Store;
 use crate::{gitcmd, BenchResult};
+
+mod planted;
+
+pub use planted::EpisodeSummary;
 
 const SOURCE: &str = "claude-code";
 const CLIENT: &str = "cw-bench";
@@ -50,6 +56,8 @@ pub struct EventMix {
     pub real_edit: u64,
     pub real_delete: u64,
     pub cmd_noise: u64,
+    /// Revisions and commands of planted episodes (`planted`).
+    pub planted: u64,
     pub unchanged_noop: u64,
     pub sessions: u64,
 }
@@ -77,6 +85,8 @@ pub struct CorpusOutcome {
     pub mix: EventMix,
     pub skipped: SkipCounts,
     pub segments: Vec<SegmentOutcome>,
+    pub episodes: EpisodeSummary,
+    pub quality: QualityReport,
 }
 
 /// Whole-store results; deciles are tenths of `planned_events` (D5).
@@ -91,6 +101,9 @@ pub struct ReplayOutcome {
     pub storage: Vec<StorageSnapshot>,
     pub latency: BTreeMap<String, OpLatency>,
     pub corpora: Vec<CorpusOutcome>,
+    /// Written to `ground_truth.json`, never into `results.json`.
+    #[serde(skip)]
+    pub ground_truth: Vec<EpisodeTruth>,
 }
 
 /// Simulated time, event count and decile boundaries for the whole run.
@@ -150,9 +163,16 @@ pub fn run_replay(scratch: &ScratchDir, cfg: ReplayConfig) -> BenchResult<Replay
     let progress = Progress::new(cfg.seed);
     let mut bench = Bench { store: Store::open(&data)?, progress, cfg };
     let mut ws = WorkspaceReplay::open(&mut bench, worktree, scratch.root())?;
-    let estimated_events = ws.estimated_events();
+    let estimated_events = ws.plan_episodes(&bench);
     bench.progress.planned = bench.cfg.target_events.min(estimated_events).max(1);
     let mut reason = drive(&mut bench, &mut ws)?;
+    if reason != "interrupted" {
+        match ws.finish_episodes(&mut bench) {
+            Ok(()) => {}
+            Err(_) if bench.stopped() => reason = "interrupted",
+            Err(e) => return Err(e),
+        }
+    }
     // After Ctrl+C our git children are gone: skip the final checkpoint (it runs `git status`),
     // and a Ctrl+C that lands during it still ends as `interrupted` with partial results.
     if reason != "interrupted" {
@@ -163,7 +183,8 @@ pub fn run_replay(scratch: &ScratchDir, cfg: ReplayConfig) -> BenchResult<Replay
         }
     }
     ws.final_snapshot(&mut bench)?;
-    let corpus = ws.outcome();
+    let mut corpus = ws.outcome();
+    corpus.quality = ws.score_quality(&bench)?;
     let store = &bench.store;
     Ok(ReplayOutcome {
         events: bench.progress.events,
@@ -175,6 +196,7 @@ pub fn run_replay(scratch: &ScratchDir, cfg: ReplayConfig) -> BenchResult<Replay
         storage: store.snapshots.clone(),
         latency: store.latency.summarize(),
         corpora: vec![corpus],
+        ground_truth: ws.take_ground_truth(),
     })
 }
 
@@ -215,6 +237,15 @@ pub struct WorkspaceReplay {
     last_path: Option<String>,
     segment_first: usize,
     segments: Vec<SegmentOutcome>,
+    /// Set by `plan_episodes` once the run size is known.
+    episodes: Option<EpisodeRunner>,
+}
+
+/// Where a simulated command comes from (event mix and stream line).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CmdOrigin {
+    Noise,
+    Planted,
 }
 
 impl WorkspaceReplay {
@@ -226,14 +257,14 @@ impl WorkspaceReplay {
         let mut ws = Self {
             corpus, runner: bench.cfg.runner, scratch_root: scratch_root.to_path_buf(), workspace_id,
             session_id: 0, next_index: 1, events: 0, mix: EventMix::default(), dirty: HashSet::new(),
-            recorded_paths: HashSet::new(), last_path: None, segment_first: 1, segments: Vec::new(),
+            recorded_paths: HashSet::new(), last_path: None, segment_first: 1, segments: Vec::new(), episodes: None,
         };
         ws.open_session(bench)?;
         Ok(ws)
     }
 
     /// D5: file changes in history plus the expected number of noise commands.
-    fn estimated_events(&self) -> u64 {
+    fn estimated_real_events(&self) -> u64 {
         let totals = self.corpus.change_totals();
         totals.file_changes + totals.commits_with_writes * COMMAND_PERCENT * COMMANDS_PER_NOISY_COMMIT_X2 / 200
     }
@@ -284,6 +315,7 @@ impl WorkspaceReplay {
         if let Some(touched) = applied.written.first() {
             self.maybe_run_commands(bench, touched)?;
         }
+        self.run_episodes(bench, applied.written.first().map(String::as_str))?;
         let segment_commits = self.next_index - self.segment_first;
         if self.dirty.len() >= SEGMENT_DIRTY_CAP || segment_commits >= SEGMENT_MAX_COMMITS {
             self.close_segment(bench, Some(&applied.sha))?;
@@ -328,12 +360,12 @@ impl WorkspaceReplay {
         for _ in 0..count {
             self.tick(bench)?;
             let cmd = noise::make_command(&mut bench.progress.rng, self.runner, touched);
-            self.record_command(bench, &cmd)?;
+            self.record_command(bench, &cmd, CmdOrigin::Noise)?;
         }
         Ok(())
     }
 
-    fn record_command(&mut self, bench: &mut Bench, cmd: &noise::NoiseCommand) -> BenchResult<()> {
+    fn record_command(&mut self, bench: &mut Bench, cmd: &noise::SimCommand, origin: CmdOrigin) -> BenchResult<i64> {
         let agent_session = self.agent_session(&bench.progress);
         let cwd = self.corpus.worktree.as_path().display().to_string();
         let started_at = bench.progress.clock.now_ms();
@@ -344,12 +376,22 @@ impl WorkspaceReplay {
             duration_ms: cmd.duration_ms, raw_output: &cmd.output,
         };
         let started = Instant::now();
-        cw_core::graph::record_command_run(&mut bench.store.conn, &run)?;
+        let recorded = cw_core::graph::record_command_run(&mut bench.store.conn, &run)?;
         bench.record("record_command_run", started);
         bench.progress.clock.advance(cmd.duration_ms);
-        self.mix.cmd_noise += 1;
-        bench.store.record_stream(&format!("cmd|{started_at}|{}|{}\n", cmd.command, cmd.exit_code));
-        self.after_event(bench)
+        let tag = match origin {
+            CmdOrigin::Noise => {
+                self.mix.cmd_noise += 1;
+                "cmd"
+            }
+            CmdOrigin::Planted => {
+                self.mix.planted += 1;
+                "pcmd"
+            }
+        };
+        bench.store.record_stream(&format!("{tag}|{started_at}|{}|{}\n", cmd.command, cmd.exit_code));
+        self.after_event(bench)?;
+        Ok(recorded.id)
     }
 
     /// Counts the event; at each decile boundary measures storage and runs the read probes.
@@ -426,6 +468,8 @@ impl WorkspaceReplay {
             mix: self.mix.clone(),
             skipped: self.corpus.skipped.clone(),
             segments: self.segments.clone(),
+            episodes: self.episode_summary(),
+            quality: QualityReport::default(),
         }
     }
 }

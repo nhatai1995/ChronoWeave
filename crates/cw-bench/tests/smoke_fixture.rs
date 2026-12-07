@@ -131,7 +131,7 @@ fn ac_safe_05_ac_safe_06_ac_safe_12_replays_fixture_deterministically_without_to
 
     let r1 = read_results(&out1);
     let r2 = read_results(&out2);
-    assert_eq!(r1["schema"], 2);
+    assert_eq!(r1["schema"], 3);
     assert_eq!(r1["stopped_reason"], "history_exhausted");
     let corpus = &r1["corpora"][0];
     assert_eq!(corpus["commits_replayed"], 5);
@@ -140,8 +140,14 @@ fn ac_safe_05_ac_safe_06_ac_safe_12_replays_fixture_deterministically_without_to
     assert_eq!(corpus["skipped"]["symlink"], 1);
     assert_eq!(corpus["skipped"]["gitlink"], 1);
     assert_eq!(corpus["skipped"]["unsafe_path"], 2, "`.GIT/x` add (c4b) and delete (c5) are counted, never applied");
-    // Probes ran (and rolled back): still exactly the 5 replayed revisions.
-    assert_eq!(r1["db_row_counts"]["file_revisions"], 5);
+    // 4 writing commits host one planted episode (4 revisions + 2 commands).
+    let completed = corpus["episodes"]["completed"].as_u64().expect("completed");
+    assert_eq!(completed, 1);
+    assert_eq!(corpus["mix"]["planted"].as_u64(), Some(6 * completed));
+    let truth: Value = serde_json::from_str(&fs::read_to_string(out1.join("ground_truth.json")).expect("truth")).expect("json");
+    assert_eq!(truth.as_array().map(Vec::len), Some(completed as usize));
+    // Probes ran (and rolled back): exactly the 5 replayed plus the planted revisions.
+    assert_eq!(r1["db_row_counts"]["file_revisions"].as_u64(), Some(5 + 4 * completed));
     assert_eq!(r1["event_stream_hash"], r2["event_stream_hash"]);
     assert_eq!(r1["db_row_counts"], r2["db_row_counts"]);
     assert_eq!(corpus["segments"], r2["corpora"][0]["segments"]);

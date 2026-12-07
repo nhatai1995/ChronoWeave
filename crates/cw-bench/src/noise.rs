@@ -6,9 +6,9 @@ const FAIL_PERCENT: u64 = 5;
 const MIN_OUTPUT_BYTES: u64 = 512;
 const MAX_OUTPUT_BYTES: u64 = 16 * 1024;
 
-/// One simulated command and its captured output.
+/// One simulated command and its captured output (noise and planted episodes).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NoiseCommand {
+pub struct SimCommand {
     pub command: String,
     pub exit_code: i32,
     pub duration_ms: i64,
@@ -23,7 +23,7 @@ pub enum Runner {
 }
 
 /// Builds a test command scoped to the top-level dir of `touched` (a recently written path).
-pub fn make_command(rng: &mut SplitMix64, runner: Runner, touched: &str) -> NoiseCommand {
+pub fn make_command(rng: &mut SplitMix64, runner: Runner, touched: &str) -> SimCommand {
     let scope = touched.split('/').next().unwrap_or("root");
     let failed = rng.chance(FAIL_PERCENT);
     let command = match runner {
@@ -32,7 +32,7 @@ pub fn make_command(rng: &mut SplitMix64, runner: Runner, touched: &str) -> Nois
     };
     let target_len = rng.range(MIN_OUTPUT_BYTES, MAX_OUTPUT_BYTES) as usize;
     let output = render_output(rng, runner, touched, failed, target_len);
-    NoiseCommand {
+    SimCommand {
         command,
         exit_code: i32::from(failed),
         duration_ms: rng.range(300, 60_000) as i64,

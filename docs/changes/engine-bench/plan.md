@@ -118,3 +118,77 @@ Rủi ro / đã cân nhắc & loại bỏ:
   - Phần còn lại là nhiễu máy (hai lần chạy cùng seed lệch nhau 10 s).
 - Đòn bẩy còn lại: đường daemon batch (`capture_file_revisions_batch`: 1 `ls-tree` + `cat-file --batch` cho cả lô, slice 5) và cache nội dung để pass ≥ 2 không cần `git restore` (slice 6). Budget 10 phút cho quick sẽ đánh giá lại ở slice 5.
 - Trước khi slice 3 nối `write_file` vào luồng chạy: `is_safe_corpus_path` phải từ chối thêm tên thiết bị Windows (`CON`, `NUL`, `COM1`…). Gợi ý này đến từ security review slice 2.
+
+## Slice 3 — thiết kế đề xuất (2026-12-08)
+Làm bước 5–6. Module mới: `episode.rs` (sinh episode + ground truth, thuần, không I/O), `quality.rs` (chấm điểm, chỉ đọc DB). `replay.rs` chỉ thêm 1 hook gọi episode giữa hai commit (file đã 446 dòng, không nhồi thêm).
+
+**Cơ chế cw-core đã đọc (quyết định cách dựng GT):**
+- `REVERTED`: revision mới có hash = `new`/`prev` của revision cũ **cùng path, cùng session** → mọi revision ở giữa bị đánh dấu.
+- `FIXED_BY`: lệnh pass có fingerprint = (hoặc prefix `LIKE "<fp> %"`) lệnh fail gần nhất → cạnh cmd→cmd, và **mọi** revision chen giữa (mọi path, chưa bị revert) → cmd fail.
+- `EDITED_BEFORE`: revision từ lần ok gần nhất cùng fingerprint (tối thiểu cửa sổ 15 phút) tới lúc lệnh chạy, mọi path.
+- `MENTIONED_IN_OUTPUT`: path trong output khớp với 400 revision gần nhất.
+
+**Episode (một chuỗi, cùng session, timestamp từ đồng hồ mô phỏng):**
+1. Ghi H0 vào file planted → capture.
+2. Lệnh fail `"<runner test scope> ep<id>"`, output nhắc path planted + token lỗi.
+3. Sửa thử H1 → capture. 4. Revert về H0 → capture (kỳ vọng REVERTED H1→revert).
+5. Sửa thật H2 → capture. 6. Cùng lệnh, pass (kỳ vọng FIXED_BY cmd→cmd và H2→cmd fail).
+- Giữa các bước chen 0–K event thật (seed) để đo độ loãng; vì vậy noise có thể xen vào — đó chính là thứ cần đo.
+- File planted: `<thư mục top-level của path thật vừa chạm>/__cwb_ep<id>.<ext theo runner>`, **untracked**, không chạm file tracked → `restore`/`reset --mixed` và dòng event thật không bị ảnh hưởng. Ghi qua `Corpus::write_file` (đã chặn tên thiết bị).
+- Lịch: số episode cố định `clamp(planned_events / 150, 20, 2000)`, rải đều theo chỉ số commit ước lượng → smoke ≈ 33 episode (đủ để recall@10 có nghĩa, không phụ thuộc may rủi 2%).
+- RNG riêng `SplitMix64(seed ^ EPISODE_SALT)` cho nội dung/biến thể; đồng hồ vẫn dùng chung (planted event tiêu thời gian thật).
+
+**Biến thể (tỉ lệ theo seed):** `expected_hit` 60%; `expected_miss_by_design` 40% chia đều:
+`cross_session` (revert sau khi mở session mới → không REVERTED), `near_revert` (H0 lệch 1 dấu cách → không REVERTED), `fingerprint_drift` (lệnh pass thêm `--release` → không FIXED_BY), `long_gap` (lệnh fail > 15 phút sau edit và có ok cùng fp trước đó → không EDITED_BEFORE).
+Biến thể miss mà engine vẫn tạo cạnh → báo `unexpected_hit`, không tính là đúng.
+
+**Ground truth** (`runs/<x>/ground_truth.json`, gitignored): id của rev/cmd ghi lúc insert (id tất định theo seed). Mỗi episode: variant, cạnh kỳ vọng, query unique/generic.
+- Cạnh lý tưởng: REVERTED {H1→revert}; FIXED_BY {fail→pass, H2→fail}; EDITED_BEFORE strict {H0 rev→fail}, loose = mọi rev planted của episode.
+- Cạnh thừa do engine được **phân loại**, không chỉ đếm: `revert_rev` (rev revert bị gắn FIXED_BY), `interleaved_real`, `noise_cross_resolve` (noise pass "giải" lệnh planted qua prefix LIKE), `other`.
+
+**Chất lượng (bước 6):**
+- Retrieval: `query_hybrid_search_hits(FtsOnly, All, limit 10)` (đúng API mà MCP `search_causal_memory` gọi). Unique = token lỗi riêng của episode; generic = câu lỗi chung của runner + stem file planted. Relevant = cmd fail của episode. Báo recall@1/5/10, MRR theo tầng, theo decile chèn (episode cũ vs mới).
+- "Trả lời được 'cái gì đã sửa X'": từ cmd fail theo FIXED_BY → H2 có nằm trong tập rev không, và kích thước tập (độ loãng).
+- Precision/recall từng loại cạnh trên `expected_hit`; tỉ lệ `correctly_missed` trên miss-by-design.
+- `--dump-edges N`: in N cạnh mẫu (có seed) kèm loại để đối chiếu tay. Không in nội dung file.
+- results.json: thêm `quality` (schema 3), `mix.planted`.
+
+**Verify:**
+- Unit (`episode.rs`): cùng seed → cùng lịch/biến thể; nội dung H0≠H1≠H2, `near_revert` khác H0 đúng 1 byte.
+- Integration trên fixture (DB tạm, không replay git): mỗi biến thể tạo đúng/thiếu đúng cạnh kỳ vọng; một case noise pass cùng prefix → phân loại `noise_cross_resolve`.
+- Smoke Rydex 2 lần: hash + `quality` trùng nhau; `quality.unique.recall@10 ≥ 0.95`; đối chiếu tay 10 cạnh từ `--dump-edges 10`; Rydex status/HEAD không đổi.
+- `cargo test -p cw-bench`, clippy workspace, AC trace.
+
+Rủi ro / đã cân nhắc & loại bỏ:
+- **Ground truth vòng tròn** (đã nêu ở trên): biến thể miss + phân loại cạnh thừa + tầng generic; báo cáo ghi "planted". Số này đo khả năng lấy ra dưới nhiễu/quy mô, không đo chất lượng thực tế với agent.
+- **File untracked có thể bị cw-core bỏ qua** (ignore rules / denylist) → episode âm thầm rỗng. Chặn: sau mỗi capture planted kiểm `recorded.is_some()`, nếu không → lỗi `Invariant` (fail to, không tính sai).
+- **Slice 4 restore** so worktree với git: file planted untracked sẽ là "thừa". Ghi chú để slice 4 loại thư mục `__cwb_ep*`.
+- **id tất định**: đúng khi chỉ một writer và không có probe ghi; slice 2 đã có invariant probe không ghi.
+- **`event_stream_hash` đổi so với slice 2**: chủ ý, ghi vào kết quả.
+- **Generic query có thể quá dễ/khó** tùy dữ liệu Rydex: chấp nhận ở slice 3, báo kèm số hit trung bình của query để biết độ khó.
+- Đã loại: dùng file tracked thật làm file planted (đụng `restore`, làm lệch dòng thật); dùng "edit thật kế tiếp" làm bản fix (không tất định về thời điểm, khó GT); tỉ lệ ngẫu nhiên 2%/commit (quá ít episode ở smoke); đo semantic search (Q đã chốt: không Ollama).
+- **Bug sẵn có, ngoài scope:** `query_linked_files` (`crates/cw-mcp/src/db_ops.rs`) `LIMIT 6` không `ORDER BY` (giống LESSONS 2026-12-07). Ghi thành issue riêng, không sửa trong slice này.
+
+### Slice 3 — điều chỉnh khi code (2026-12-08)
+- Episode chạy thành 2 burst: A (H0 → fail → H1 → revert) liền một session, dùng `advance` thay cho `tick`. Như vậy `expected_hit` không bị session break làm miss oan. B (H2 → pass) chạy sau 0–2 commit thật.
+- Path không được cw-core ghi lại ở H0 → bỏ episode đó và đếm vào `skipped_unrecorded`, không dừng cả run. Path đã ghi ở H0 mà bước sau không ghi được → lỗi `Invariant`.
+- Số episode được chặn thêm bởi `commits_có_ghi / 3` (một episode chiếm tối đa 3 commit).
+- Không thêm flag `--dump-edges`. Muốn đối chiếu tay thì dùng `ground_truth.json` + `--keep-temp` + SQL. Bớt được một bề mặt CLI.
+- FTS của cw-core không có BM25: cả keyword thành một cụm trigram, xếp theo thời gian mới nhất. Vì vậy query generic = cụm lỗi chung của runner, và báo thêm `generic_by_age` (5 nhóm, cũ → mới).
+- `FIXED_BY` tách thành `FIXED_BY_rev` và `FIXED_BY_cmd`. Thêm `fail_resolved_by_other` (noise/planted) để đếm số lần lỗi planted bị một lệnh có fingerprint là prefix "giải" trước.
+
+## Kết quả slice 3 (2026-12-08)
+- Xong bước 5–6. Unit 43, integration 2 + 1 + 7 pass; clippy workspace sạch. Review: `reviews/2026-12-08_review_engine-bench-slice3.md` (2 Important đã sửa).
+- Smoke Rydex (seed 1, chạy 2 lần) cho kết quả trùng nhau: `event_stream_hash`, `db_row_counts` và `quality` đều giống. 5.249 event, ước lượng D5 là 5.244. 33/33 episode hoàn tất, 0 bị bỏ qua. Mỗi run khoảng 114 s.
+- **Retrieval:** unique R@10 = 1,00, đạt ngưỡng ≥ 0,95. Generic R@10 = 0,27 và MRR = 0,08. Theo tuổi: 3 nhóm cũ nhất đều 0, nhóm 4 là 0,43, nhóm mới nhất 1,00. FTS xếp theo thời gian mới nhất nên chỉ khoảng 10 lỗi gần nhất là còn tìm thấy bằng câu lỗi chung. Ở quy mô 1 năm, đây là điểm yếu số 1.
+- **Cạnh:**
+  - REVERTED: recall 1,00, chính xác tuyệt đối.
+  - FIXED_BY: recall 0,90. 3/30 bị lệnh noise có fingerprint là prefix "giải" trước. Precision của `FIXED_BY_rev` là 0,28: mỗi lần sửa kéo theo trung bình ~5 rev thừa, gồm 144 rev thật chen giữa và 27 rev revert.
+  - EDITED_BEFORE: recall 1,00 nhưng precision 0,10, tức trung bình ~10 rev cho mỗi lệnh fail.
+  - Không có biến thể miss-by-design nào bị engine tạo cạnh ngoài dự kiến (`unexpected_hit` = 0).
+- **Đối chiếu tay 10 cạnh:** thay bằng `tests/episode_edges.rs`. Test này chạy 40 episode qua cw-core thật, kiểm từng cạnh theo từng biến thể, và có thêm một case noise "giải" nhầm lỗi planted.
+- **Đề xuất cho cw-core (ngoài bench, cần quyết định riêng):**
+  1. FTS có xếp theo độ liên quan (bm25) hoặc trộn với recency.
+  2. FIXED_BY chỉ giữ rev cùng path với path được nhắc trong lỗi, hoặc hạ confidence cho rev khác path.
+  3. Siết match prefix fingerprint.
+  4. `query_linked_files` thêm `ORDER BY`.

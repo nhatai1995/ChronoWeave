@@ -4,10 +4,12 @@
 //! storage growth and ingest latency. See `docs/changes/engine-bench/plan.md`.
 
 pub mod corpus;
+pub mod episode;
 pub mod gitcmd;
 pub mod measure;
 pub mod noise;
 pub mod probe;
+pub mod quality;
 pub mod replay;
 pub mod report;
 pub mod rng;
