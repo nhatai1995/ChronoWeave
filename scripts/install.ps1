@@ -24,9 +24,12 @@ param(
     $ErrorActionPreference = "Stop"
     $ProgressPreference = "SilentlyContinue"
 
-    [Net.ServicePointManager]::SecurityProtocol = (
-        [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    )
+    $currentProto = [int][Net.ServicePointManager]::SecurityProtocol
+    if ($currentProto -ne 0 -and ($currentProto -band [int][Net.SecurityProtocolType]::Tls12) -eq 0) {
+        [Net.ServicePointManager]::SecurityProtocol = (
+            [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        )
+    }
 
     function Get-Sha256Hex {
         param([string]$Path)
@@ -127,8 +130,11 @@ param(
 
         New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
-        # Clean up any leftover .old files from a previous upgrade while MCP/IDE held a lock.
-        Get-ChildItem -Path $InstallDir -Filter "*.old*" -ErrorAction SilentlyContinue | ForEach-Object {
+        # Clean up leftover .old / .new files belonging strictly to ChronoWeave binaries.
+        Get-ChildItem -Path $InstallDir -File -ErrorAction SilentlyContinue | Where-Object {
+            $_.Name -match '^(cw|chronoweave-daemon|chronoweave-mcp)\.exe\.old(\.[0-9a-f]{6})?$' -or
+            $_.Name -match '^\.(cw|chronoweave-daemon|chronoweave-mcp)\.exe\.new$'
+        } | ForEach-Object {
             Remove-Item -Force $_.FullName -ErrorAction SilentlyContinue
         }
 
@@ -136,8 +142,8 @@ param(
         $ExistingCw = Join-Path $InstallDir "cw.exe"
         if (Test-Path $ExistingCw) {
             try {
-                & $ExistingCw daemon status 2>$null | Out-Null
-                if ($LASTEXITCODE -eq 0) {
+                $statusOut = & $ExistingCw daemon status 2>$null
+                if (($statusOut -join "`n") -match '(?m)^status=running\b') {
                     $WasDaemonRunning = $true
                 }
             } catch {
@@ -153,9 +159,8 @@ param(
             }
         }
 
-        # Stage all binaries inside $InstallDir first, then swap atomically per binary.
-        # If an executable (e.g. chronoweave-mcp.exe) is actively locked by Claude Code/Cursor,
-        # rename it to *.old (Windows allows renaming running binaries) and place the new one.
+        # Stage all binaries inside $InstallDir first, then move existing binaries to *.old
+        # before placing the new ones (full transactional rollback on any failure).
         $StagedBins = @{}
         foreach ($bin in $Bins) {
             $src = Join-Path $ExtractDir $bin
@@ -165,7 +170,7 @@ param(
         }
 
         $BackedUp = @{}
-        $InstalledNew = New-Object System.Collections.Generic.List[string]
+        $PlacedBins = New-Object System.Collections.Generic.List[string]
         $KeptOld = New-Object System.Collections.Generic.List[string]
 
         try {
@@ -173,31 +178,24 @@ param(
                 $dest = Join-Path $InstallDir $bin
                 $staged = $StagedBins[$bin]
                 if (Test-Path $dest) {
-                    $removed = $false
-                    try {
-                        Remove-Item -Force $dest -ErrorAction Stop
-                        $removed = $true
-                    } catch {
-                        # File is locked by a running process; fall back to rename-aside below.
+                    $oldPath = Join-Path $InstallDir ("$bin.old")
+                    if (Test-Path $oldPath) {
+                        $oldPath = Join-Path $InstallDir ("$bin.old." + [Guid]::NewGuid().ToString("N").Substring(0, 6))
                     }
-                    if (-not $removed) {
-                        $oldPath = Join-Path $InstallDir ("$bin.old")
-                        if (Test-Path $oldPath) {
-                            $oldPath = Join-Path $InstallDir ("$bin.old." + [Guid]::NewGuid().ToString("N").Substring(0, 6))
-                        }
-                        Move-Item -Force $dest $oldPath -ErrorAction Stop
-                        $BackedUp[$bin] = $oldPath
-                        $KeptOld.Add($bin)
-                    }
+                    Move-Item -Force $dest $oldPath -ErrorAction Stop
+                    $BackedUp[$bin] = $oldPath
                 }
                 Move-Item -Force $staged $dest -ErrorAction Stop
-                $InstalledNew.Add($bin)
+                $PlacedBins.Add($bin)
             }
         } catch {
-            foreach ($bin in $InstalledNew) {
+            foreach ($bin in $PlacedBins) {
                 $dest = Join-Path $InstallDir $bin
-                if ($BackedUp.ContainsKey($bin) -and (Test-Path $BackedUp[$bin])) {
-                    Remove-Item -Force $dest -ErrorAction SilentlyContinue
+                Remove-Item -Force $dest -ErrorAction SilentlyContinue
+            }
+            foreach ($bin in $BackedUp.Keys) {
+                $dest = Join-Path $InstallDir $bin
+                if (Test-Path $BackedUp[$bin]) {
                     Move-Item -Force $BackedUp[$bin] $dest -ErrorAction SilentlyContinue
                 }
             }
@@ -207,7 +205,24 @@ param(
                     Remove-Item -Force $staged -ErrorAction SilentlyContinue
                 }
             }
+            if ($WasDaemonRunning -and (Test-Path $ExistingCw)) {
+                try {
+                    & $ExistingCw daemon start 2>$null | Out-Null
+                } catch {
+                    # Best-effort restore of previous daemon state.
+                }
+            }
             throw
+        }
+
+        foreach ($bin in $Bins) {
+            if ($BackedUp.ContainsKey($bin) -and (Test-Path $BackedUp[$bin])) {
+                try {
+                    Remove-Item -Force $BackedUp[$bin] -ErrorAction Stop
+                } catch {
+                    $KeptOld.Add($bin)
+                }
+            }
         }
 
         if (-not $NoPathUpdate) {

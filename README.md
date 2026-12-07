@@ -27,7 +27,7 @@ irm https://github.com/nhatai1995/ChronoWeave/releases/latest/download/install.p
 curl -fsSL https://github.com/nhatai1995/ChronoWeave/releases/latest/download/install.sh | sh
 ```
 
-Both installers download the platform archive plus `SHA256SUMS.txt`, verify the SHA256 checksum before extracting, and stop any running daemon cleanly during upgrades. You can also download archives directly from [GitHub Releases](https://github.com/nhatai1995/ChronoWeave/releases).
+Both installers download the platform archive plus `SHA256SUMS.txt`, verify the SHA256 checksum before extracting, and cleanly handle daemon stop/restart during upgrades. Prebuilt Linux `x86_64` binaries target **glibc >= 2.35** (Ubuntu 22.04+, Debian 12+, RHEL 9+); older distros can build from source below. You can also download archives directly from [GitHub Releases](https://github.com/nhatai1995/ChronoWeave/releases).
 
 ### Build from Source
 

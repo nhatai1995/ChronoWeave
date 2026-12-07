@@ -913,11 +913,8 @@ pub(crate) fn delete_fts_entities(
 pub(crate) fn cleanup_orphaned_embeddings(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
     match tx.execute(
         "DELETE FROM memory_embeddings
-         WHERE NOT EXISTS (
-           SELECT 1 FROM memory_fts f
-           WHERE f.workspace_id = memory_embeddings.workspace_id
-             AND f.entity_type = memory_embeddings.entity_type
-             AND f.entity_id = memory_embeddings.entity_id
+         WHERE (workspace_id, entity_type, entity_id) NOT IN (
+           SELECT workspace_id, entity_type, entity_id FROM memory_fts
          )",
         [],
     ) {

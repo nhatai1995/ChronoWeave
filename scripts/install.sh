@@ -213,7 +213,8 @@ main() {
   mkdir -p "$install_dir"
   was_daemon_running=0
   if [ -x "$install_dir/cw" ]; then
-    if "$install_dir/cw" daemon status >/dev/null 2>&1; then
+    status_out="$("$install_dir/cw" daemon status 2>/dev/null || true)"
+    if printf '%s\n' "$status_out" | grep -q '^status=running'; then
       was_daemon_running=1
       "$install_dir/cw" daemon stop >/dev/null 2>&1 || true
     fi

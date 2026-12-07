@@ -218,7 +218,12 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
         .split_whitespace()
         .nth(1)
         .and_then(|code| code.parse().ok())
-        .ok_or_else(|| format!("invalid HTTP status line from Ollama: `{status_line}`"))?;
+        .ok_or_else(|| {
+            format!(
+                "invalid HTTP status line from Ollama: `{}`",
+                truncate_err(status_line.as_bytes())
+            )
+        })?;
 
     let mut is_chunked = false;
     let mut content_length: Option<usize> = None;
@@ -262,7 +267,7 @@ fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>, String> {
             .map_err(|_| "invalid UTF-8 in chunk size".to_string())?;
         let hex_size = size_line.split(';').next().unwrap_or("").trim();
         let chunk_len = usize::from_str_radix(hex_size, 16)
-            .map_err(|_| format!("invalid chunk size `{hex_size}`"))?;
+            .map_err(|_| format!("invalid chunk size `{}`", truncate_err(hex_size.as_bytes())))?;
         input = &input[crlf + 2..];
         if chunk_len == 0 {
             break;
@@ -1092,6 +1097,7 @@ mod tests {
         let t0 = Instant::now();
         let err = ollama_embed(&cfg, "hello world").expect_err("trickle server must timeout");
         let elapsed = t0.elapsed();
+        assert!(err.contains("timed out"), "unexpected error: {err}");
         assert!(
             elapsed < Duration::from_millis(1800),
             "expected overall deadline < 1.8s, took {elapsed:?}: {err}"
@@ -1235,7 +1241,7 @@ mod tests {
         };
         let gc_rep = run_gc_with_grace(&mut conn, &cas, &cw_cfg, now_ms, 0).unwrap();
         assert_eq!(gc_rep.expired_commands, 1);
-        assert_eq!(old_cmd.id, old_cmd.id);
+        assert!(old_cmd.id > 0);
         assert_eq!(count_workspace_embeddings(&conn, ws_id, &cfg.model), 0);
 
         // forget_memory_entity gracefully handles missing memory_embeddings table too.

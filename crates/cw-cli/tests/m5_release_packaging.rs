@@ -87,6 +87,7 @@ fn windows_install_ps1_verifies_sha256_installs_and_rejects_tampered_checksum() 
     let stage = TempDir::new().unwrap();
     let dist = TempDir::new().unwrap();
     let install_dir = TempDir::new().unwrap();
+    let isolated_data = TempDir::new().unwrap();
     let version = format!("v{}", env!("CARGO_PKG_VERSION"));
     let archive_name = format!("chronoweave-{version}-x86_64-pc-windows-msvc.zip");
     let archive_path = dist.path().join(&archive_name);
@@ -129,6 +130,7 @@ fn windows_install_ps1_verifies_sha256_installs_and_rejects_tampered_checksum() 
 
     // 1. Valid checksum: install.ps1 must succeed and installed cw.exe must report exact version.
     let ok_out = Command::new("powershell")
+        .env("CW_DATA_DIR", isolated_data.path())
         .args([
             "-NoProfile",
             "-ExecutionPolicy",
@@ -174,6 +176,7 @@ fn windows_install_ps1_verifies_sha256_installs_and_rejects_tampered_checksum() 
     )
     .unwrap();
     let bad_out = Command::new("powershell")
+        .env("CW_DATA_DIR", isolated_data.path())
         .args([
             "-NoProfile",
             "-ExecutionPolicy",
@@ -196,15 +199,19 @@ fn windows_install_ps1_verifies_sha256_installs_and_rejects_tampered_checksum() 
         "tampered archive must not install cw.exe"
     );
 
-    // 3. Upgrade while chronoweave-mcp.exe is actively locked by a running process (e.g., Claude Code).
+    // 3. Upgrade while chronoweave-mcp.exe is actively locked by a running process (e.g., Claude Code),
+    // with isolated CW_DATA_DIR (R3), unrelated .old file preserved (R2), and stopped daemon staying stopped (R1).
     let lock_dir = TempDir::new().unwrap();
     let locked_mcp = lock_dir.path().join("chronoweave-mcp.exe");
+    let unrelated_old = lock_dir.path().join("notes.old.txt");
     fs::copy(cw_bin(), &locked_mcp).unwrap();
     fs::copy(cw_bin(), lock_dir.path().join("cw.exe")).unwrap();
     fs::write(lock_dir.path().join("chronoweave-daemon.exe"), b"old-daemon").unwrap();
+    fs::write(&unrelated_old, b"keep me").unwrap();
 
     // `cw.exe hook claude-code PreToolUse` blocks reading stdin until EOF/kill, holding a real Windows image lock.
     let mut lock_child = Command::new(&locked_mcp)
+        .env("CW_DATA_DIR", isolated_data.path())
         .args(["hook", "claude-code", "PreToolUse"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -224,6 +231,7 @@ fn windows_install_ps1_verifies_sha256_installs_and_rejects_tampered_checksum() 
     )
     .unwrap();
     let upg_out = Command::new("powershell")
+        .env("CW_DATA_DIR", isolated_data.path())
         .args([
             "-NoProfile",
             "-ExecutionPolicy",
@@ -248,11 +256,29 @@ fn windows_install_ps1_verifies_sha256_installs_and_rejects_tampered_checksum() 
     let _ = lock_child.kill();
     let _ = lock_child.wait();
 
+    let upg_stdout = String::from_utf8_lossy(&upg_out.stdout);
     assert!(
         upg_out.status.success(),
-        "install.ps1 must handle locked chronoweave-mcp.exe cleanly:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&upg_out.stdout),
+        "install.ps1 must handle locked chronoweave-mcp.exe cleanly:\nstdout={upg_stdout}\nstderr={}",
         String::from_utf8_lossy(&upg_out.stderr)
+    );
+    assert!(
+        !upg_stdout.contains("Restarted ChronoWeave background daemon"),
+        "stopped daemon must NOT be auto-started on upgrade: {upg_stdout}"
+    );
+    assert!(
+        unrelated_old.exists(),
+        "R2: unrelated *.old.txt file in InstallDir must never be deleted"
+    );
+    let status_after = Command::new(lock_dir.path().join("cw.exe"))
+        .env("CW_DATA_DIR", isolated_data.path())
+        .args(["daemon", "status"])
+        .output()
+        .expect("check isolated daemon status");
+    assert!(
+        String::from_utf8_lossy(&status_after.stdout).contains("status=stopped"),
+        "isolated daemon must stay stopped: {}",
+        String::from_utf8_lossy(&status_after.stdout)
     );
     assert_eq!(
         fs::read(&locked_mcp).unwrap(),
@@ -290,6 +316,7 @@ fn unix_install_sh_verifies_sha256_installs_and_rejects_tampered_checksum() {
     let stage = TempDir::new().unwrap();
     let dist = TempDir::new().unwrap();
     let install_dir = TempDir::new().unwrap();
+    let isolated_data = TempDir::new().unwrap();
     let version = format!("v{}", env!("CARGO_PKG_VERSION"));
     let archive_name = format!("chronoweave-{version}-{target}.tar.gz");
     let archive_path = dist.path().join(&archive_name);
@@ -341,6 +368,7 @@ fn unix_install_sh_verifies_sha256_installs_and_rejects_tampered_checksum() {
 
     // 1. Valid checksum: install.sh succeeds and installed cw outputs exact version.
     let ok_out = Command::new("sh")
+        .env("CW_DATA_DIR", isolated_data.path())
         .args([
             &script.to_string_lossy(),
             "--version",
@@ -373,7 +401,28 @@ fn unix_install_sh_verifies_sha256_installs_and_rejects_tampered_checksum() {
         format!("cw {}", env!("CARGO_PKG_VERSION"))
     );
 
-    // 2. Tampered checksum: install.sh must fail closed.
+    // 2. Re-install over existing cw with stopped daemon must NOT auto-start daemon (R1).
+    let upg_out = Command::new("sh")
+        .env("CW_DATA_DIR", isolated_data.path())
+        .args([
+            &script.to_string_lossy(),
+            "--version",
+            &version,
+            "--from-dir",
+            &dist.path().to_string_lossy(),
+            "--install-dir",
+            &install_dir.path().to_string_lossy(),
+        ])
+        .output()
+        .expect("re-run install.sh");
+    assert!(upg_out.status.success());
+    let upg_stdout = String::from_utf8_lossy(&upg_out.stdout);
+    assert!(
+        !upg_stdout.contains("Restarted ChronoWeave background daemon"),
+        "stopped daemon must NOT auto-start on Unix upgrade: {upg_stdout}"
+    );
+
+    // 3. Tampered checksum: install.sh must fail closed.
     let bad_dir = TempDir::new().unwrap();
     fs::write(
         dist.path().join("SHA256SUMS.txt"),
@@ -381,6 +430,7 @@ fn unix_install_sh_verifies_sha256_installs_and_rejects_tampered_checksum() {
     )
     .unwrap();
     let bad_out = Command::new("sh")
+        .env("CW_DATA_DIR", isolated_data.path())
         .args([
             &script.to_string_lossy(),
             "--version",
