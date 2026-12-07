@@ -10,3 +10,5 @@ fixtures/hook_probes/
 eval/m0/runs/
 eval/m0_real/work/
 eval/m0_real/runs/
+# cw-bench raw runs may hold private corpus paths; only aggregate baselines are committed.
+eval/engine_bench/runs/
