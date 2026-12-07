@@ -1,0 +1,501 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ChronoWeave — Causal Memory &amp; Lossless Undo for Coding Agents</title>
+  <meta name="description" content="Local-first causal context engine, zstd CAS lossless checkpoints, and MCP server in Rust for Claude Code, Codex CLI, Cursor, and Antigravity. 100% offline." />
+  <link rel="canonical" href="https://chronoweave.devry.online/" />
+  <meta property="og:url" content="https://chronoweave.devry.online/" />
+  <meta property="og:title" content="ChronoWeave — Causal Memory &amp; Lossless Undo for Coding Agents" />
+  <meta property="og:description" content="Byte-exact checkpoints without git clutter, SQLite causal graphs instead of noisy vector RAG, and ~1,200-token Work Capsules via stdio MCP." />
+  <meta property="og:type" content="website" />
+  <meta property="og:image" content="https://chronoweave.devry.online/assets/social-preview.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:image" content="https://chronoweave.devry.online/assets/social-preview.png" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a href="./index.html" class="brand">
+        <span class="brand-mark" aria-hidden="true">cw</span>
+        <span>ChronoWeave</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary navigation">
+        <a href="#workflow">How it works</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#clients">Clients</a>
+        <a href="#pricing">Pricing</a>
+        <a href="https://github.com/nhatai1995/ChronoWeave" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+      <div class="header-actions">
+        <a href="#install" class="btn btn-primary btn-sm">Install v0.6.1</a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero" id="install">
+      <div class="container">
+        <div class="hero-eyebrow hero-anim">
+          <span class="hero-dot" aria-hidden="true"></span>
+          <span>v0.6.1 · Open-Core MIT · Windows, macOS, Linux</span>
+        </div>
+
+        <h1 class="hero-title hero-anim hero-anim-2">Causal memory and lossless undo for coding agents.</h1>
+        <p class="hero-subtitle hero-anim hero-anim-3">
+          ChronoWeave snapshots uncommitted edits into a private zstd store before commands run, and compiles failures, file revisions, and reverts into a ~1,200-token Work Capsule over stdio MCP. Zero cloud, zero telemetry.
+        </p>
+
+        <div class="hero-cta-row hero-anim hero-anim-4">
+          <a href="https://github.com/nhatai1995/ChronoWeave" target="_blank" rel="noopener noreferrer" class="btn btn-primary">
+            View Source on GitHub
+          </a>
+          <a href="#pricing" class="btn btn-secondary">
+            Compare MIT vs. Pro &amp; Team
+          </a>
+        </div>
+
+        <div class="install-box hero-anim hero-anim-5" aria-label="Installation commands">
+          <div class="install-tabs" role="tablist" aria-label="Operating system">
+            <button type="button" class="tab-btn" role="tab" aria-selected="true" data-install="ps">Windows (PowerShell)</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-install="sh">macOS &amp; Linux</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-install="cargo">Cargo (Source)</button>
+          </div>
+          <div class="install-cmd-row">
+            <code class="install-cmd" id="installCmd">irm https://github.com/nhatai1995/ChronoWeave/releases/latest/download/install.ps1 | iex</code>
+            <button type="button" class="copy-btn" id="copyInstallBtn">Copy</button>
+          </div>
+          <div class="install-note" id="installNote">
+            SHA256-verified binary install (<code>cw</code>, <code>chronoweave-daemon</code>, <code>chronoweave-mcp</code>). Handles locked MCP upgrades safely.
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="workflow">
+      <div class="container">
+        <div class="section-header reveal" data-reveal>
+          <div class="section-label">Why causal graphs beat vector RAG</div>
+          <h2 class="section-title">Exact sequence, not approximate chunks.</h2>
+          <p class="section-desc">
+            Debugging is a causal sequence: which dirty files changed right before a test exited 101, and which dead ends were already reverted.
+          </p>
+        </div>
+
+        <div class="workflow-stage reveal" data-reveal>
+          <div class="workflow-tabs" role="tablist" aria-label="ChronoWeave workflow steps">
+            <button type="button" class="step-btn" role="tab" aria-selected="true" data-step="0">
+              <div class="step-kicker">01 · Pre-Run Snapshot</div>
+              <div class="step-heading">Checkpoint without git noise</div>
+              <div class="step-copy">Wrap any command with <code>cw run</code>. Uncommitted edits and untracked text files snapshot into private zstd CAS.</div>
+            </button>
+            <button type="button" class="step-btn" role="tab" aria-selected="false" data-step="1">
+              <div class="step-kicker">02 · Budgeted MCP Context</div>
+              <div class="step-heading">Skip re-reading the repo</div>
+              <div class="step-copy"><code>get_work_capsule</code> sends only failures, linked edits, reverted dead ends, and latest handoff (~1,200 tokens).</div>
+            </button>
+            <button type="button" class="step-btn" role="tab" aria-selected="false" data-step="2">
+              <div class="step-kicker">03 · Byte-Exact Recovery</div>
+              <div class="step-heading">Undo AI mistakes in &lt;0.1s</div>
+              <div class="step-copy">Preview with <code>--dry-run</code>. Restore exact CRLF/LF bytes while automatically taking a safety backup first.</div>
+            </button>
+            <button type="button" class="step-btn" role="tab" aria-selected="false" data-step="3">
+              <div class="step-kicker">04 · Live CLI Recording</div>
+              <div class="step-heading">Watch real causal recovery</div>
+              <div class="step-copy">Unedited <code>cw</code> session capture showing checkpointing, rollback, and stats in a local Rust workspace.</div>
+            </button>
+          </div>
+
+          <div class="terminal-panel">
+            <div class="terminal-bar">
+              <span id="termTitle">cw run -- cargo test --workspace</span>
+              <span class="term-status">local · offline</span>
+            </div>
+            <pre class="terminal-pre" id="termPre"></pre>
+            <div class="terminal-gif-wrap" id="termGifWrap" hidden>
+              <img src="./assets/demo.gif" alt="ChronoWeave CLI live walkthrough recording" width="960" height="580" loading="lazy" />
+              <div class="terminal-gif-caption">Unedited CLI capture from a local Rust workspace session (v0.6.1).</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="architecture">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-label">Architecture &amp; Security</div>
+          <h2 class="section-title">Engineered for local trust boundaries.</h2>
+          <p class="section-desc">
+            Written in pure Rust (MSRV 1.89) with bundled SQLite. Every network call is disabled by default; even optional local Ollama embeddings are strictly loopback-bound.
+          </p>
+        </div>
+
+        <div class="pillars reveal" data-reveal>
+          <article class="pillar">
+            <div class="pillar-num">01 / PRIVATE CAS</div>
+            <h3>Byte &amp; CRLF Exact</h3>
+            <p>
+              Resolves git baselines via <code>git cat-file --filters</code> so nested <code>.gitattributes</code> and Windows CRLF line endings match cleanly. Sensitive files (<code>.env*</code>, keys, certs) and binaries are automatically bypassed.
+            </p>
+            <div class="pillar-meta">zstd · BLAKE3 · safety backup before restore</div>
+          </article>
+
+          <article class="pillar">
+            <div class="pillar-num">02 / CAUSAL GRAPH</div>
+            <h3>SQLite WAL + FTS5</h3>
+            <p>
+              Typed edges (<code>edited_before</code>, <code>produced_by</code>, <code>fixed</code>, <code>flaky</code>) connect file hashes and compiler output. Opt-in <code>cw index</code> blends FTS5 with local Ollama cosine similarity via RRF.
+            </p>
+            <div class="pillar-meta">5 stdio MCP tools · ~1,200-token capsule cap</div>
+          </article>
+
+          <article class="pillar">
+            <div class="pillar-num">03 / ISOLATION</div>
+            <h3>Redact Before Truncate</h3>
+            <p>
+              Secrets (API tokens, auth headers, PEM blocks) are scrubbed across full payloads before truncation or persistence. Daemon IPC enforces User-Only SDDL Named Pipes on Windows and <code>0600</code> UID-checked sockets on Unix.
+            </p>
+            <div class="pillar-meta">Zero telemetry · Zero cloud dependencies</div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="clients">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-label">Open Standard</div>
+          <h2 class="section-title">Works with your coding agent out of the box.</h2>
+          <p class="section-desc">
+            One-command config setup with atomic <code>.bak</code> backups, or standard stdio MCP JSON/TOML for any compatible client.
+          </p>
+        </div>
+
+        <div class="clients-grid reveal" data-reveal>
+          <div class="client-card">
+            <div class="client-name">Claude Code</div>
+            <div class="client-cmd">cw mcp install --client claude-code</div>
+          </div>
+          <div class="client-card">
+            <div class="client-name">OpenAI Codex CLI</div>
+            <div class="client-cmd">cw mcp install --client codex</div>
+          </div>
+          <div class="client-card">
+            <div class="client-name">Cursor</div>
+            <div class="client-cmd">cw mcp install --client cursor</div>
+          </div>
+          <div class="client-card">
+            <div class="client-name">Antigravity &amp; Any MCP</div>
+            <div class="client-cmd">cw mcp install --client antigravity</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="pricing">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-label">True Open-Core</div>
+          <h2 class="section-title">Core is MIT forever. Upgrade for team &amp; safety workflows.</h2>
+          <p class="section-desc">
+            No artificial repo limits or retention paywalls in Core. Commercial tiers run 100% offline with signed Ed25519 licenses.
+          </p>
+        </div>
+
+        <div class="pricing-grid reveal" data-reveal>
+          <div class="plan">
+            <div class="plan-tier">
+              <span>Core</span>
+              <span class="plan-badge">MIT</span>
+            </div>
+            <div class="plan-price">$0 <span class="plan-unit">forever</span></div>
+            <p class="plan-sub">Full single-machine causal engine, lossless rollback, and MCP server.</p>
+            <ul class="plan-features">
+              <li><span class="check">+</span><span><code>cw run</code>, <code>cw checkpoint</code>, byte-exact <code>cw rollback</code></span></li>
+              <li><span class="check">+</span><span>Background <code>chronoweave-daemon</code> &amp; 5 stdio MCP tools</span></li>
+              <li><span class="check">+</span><span>Unlimited local repos &amp; configurable retention</span></li>
+              <li><span class="check">+</span><span>SQLite FTS5 + opt-in loopback Ollama RRF search</span></li>
+              <li><span class="check">+</span><span>Claude Code, Codex CLI, Cursor, Antigravity installers</span></li>
+            </ul>
+            <a href="#install" class="btn btn-secondary">Install Open-Source Core</a>
+          </div>
+
+          <div class="plan plan-featured">
+            <div class="plan-tier">
+              <span>Pro</span>
+              <span class="plan-badge">Most Popular · Solo</span>
+            </div>
+            <div class="plan-price">$129 <span class="plan-unit">lifetime · or $15/mo</span></div>
+            <p class="plan-sub">Pays for itself on one saved context spiral. Runs 100% offline with zero telemetry.</p>
+            <ul class="plan-features">
+              <li><span class="check">+</span><span>Everything in MIT Core</span></li>
+              <li><span class="check">+</span><span><strong>Workspace Forking &amp; Merge</strong> (<code>cw-pro fork</code> worktree + dirty overlay)</span></li>
+              <li><span class="check">+</span><span><strong>Policy Guard &amp; Audit Ledger</strong> (<code>PreToolUse</code> rules + hash-chained log)</span></li>
+              <li><span class="check">+</span><span><strong>Shared <code>.cwc</code> Capsules &amp; Visual UI</strong> (<code>127.0.0.1</code> timeline)</span></li>
+              <li><span class="check">+</span><span><strong>Personal E2E Encrypted Sync</strong> (ChaCha20-Poly1305 <code>.cwsync</code> + Ed25519 key)</span></li>
+            </ul>
+            <div class="plan-actions">
+              <a href="mailto:contact@devry.online?subject=ChronoWeave%20Pro%20Lifetime%20License%20Request" class="btn btn-primary" data-checkout="pro">Buy Pro Lifetime ($129)</a>
+              <a href="mailto:contact@devry.online?subject=ChronoWeave%20Pro%20Monthly%20License%20Request" class="plan-alt-link" data-checkout="pro-monthly">Or subscribe $15 / month</a>
+            </div>
+          </div>
+
+          <div class="plan">
+            <div class="plan-tier">
+              <span>Team</span>
+              <span class="plan-badge">Org &amp; Compliance</span>
+            </div>
+            <div class="plan-price">$35 <span class="plan-unit">/ seat / month</span></div>
+            <p class="plan-sub">Org-signed artifacts, fail-closed repo policies, and SIEM exports.</p>
+            <ul class="plan-features">
+              <li><span class="check">+</span><span>Everything in Pro + multi-seat offline org license</span></li>
+              <li><span class="check">+</span><span><strong>Org-Signed <code>.cwc</code> Enforcement</strong> (<code>--require-signed</code> Ed25519 verify)</span></li>
+              <li><span class="check">+</span><span><strong>Repo-Wide <code>require-policy</code> Guardrails</strong> (fail-closed CI/shell gates)</span></li>
+              <li><span class="check">+</span><span><strong>SIEM Audit Exports</strong> (JSONL / CSV chain-of-custody)</span></li>
+              <li><span class="check">+</span><span>Commercial VAT invoicing &amp; priority engineering support</span></li>
+            </ul>
+            <a href="mailto:contact@devry.online?subject=ChronoWeave%20Team%20License%20Request" class="btn btn-secondary" data-checkout="team">Get Team License</a>
+          </div>
+        </div>
+
+        <p class="pricing-footnote">
+          14-day money-back guarantee on all commercial licenses. See <a href="./terms.html" style="text-decoration:underline;">Terms</a>, <a href="./privacy.html" style="text-decoration:underline;">Privacy</a>, and <a href="./refund.html" style="text-decoration:underline;">Refund Policy</a>.
+        </p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>ChronoWeave &copy; 2026 DEVRY TECH CO., LTD (DEVRY TECHNOLOGY COMPANY LIMITED) · MIT Core &amp; Offline Commercial Add-ons</div>
+      <div class="footer-links">
+        <a href="https://github.com/nhatai1995/ChronoWeave" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="./terms.html">Terms</a>
+        <a href="./privacy.html">Privacy</a>
+        <a href="./refund.html">Refund Policy</a>
+        <a href="mailto:contact@devry.online" data-support-link>Support (contact@devry.online)</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    // Central checkout & contact configuration: fill paddleClientToken + paddlePrices once Paddle is approved.
+    const CW_CONFIG = {
+      supportEmail: "contact@devry.online",
+      paddleEnv: "sandbox", // "sandbox" or "production"
+      paddleClientToken: "test_e6874743e11e90cfbf983e7603d",   // e.g. "live_..." or "test_..."
+      paddlePrices: {
+        pro: "pri_01m97m4tjqrj1evxrt77884qak",
+        "pro-monthly": "pri_01m97m6xqatb2fb6qj4ptx0p8n",
+        team: "pri_01m97ma9z4hhamrssnarpsg6ga"
+      },
+      proCheckoutUrl: "",
+      proMonthlyCheckoutUrl: "",
+      teamCheckoutUrl: ""
+    };
+
+    const INSTALL_COMMANDS = {
+      ps: {
+        cmd: "irm https://github.com/nhatai1995/ChronoWeave/releases/latest/download/install.ps1 | iex",
+        note: "SHA256-verified binary install (cw, chronoweave-daemon, chronoweave-mcp). Handles locked MCP upgrades safely."
+      },
+      sh: {
+        cmd: "curl -fsSL https://github.com/nhatai1995/ChronoWeave/releases/latest/download/install.sh | sh",
+        note: "macOS (arm64/x86_64) & Linux (x86_64, glibc >= 2.35). Verifies SHA256SUMS.txt before extracting."
+      },
+      cargo: {
+        cmd: "cargo install --git https://github.com/nhatai1995/ChronoWeave cw-cli cw-daemon cw-mcp",
+        note: "Requires Rust >= 1.89 and git. Bundles SQLite via rusqlite with zero external C system libraries."
+      }
+    };
+
+    const WALKTHROUGH_STEPS = [
+      {
+        title: "cw run -- cargo test --workspace",
+        lines: [
+          ['t-muted', '$ cw run -- cargo test --workspace'],
+          ['t-ok', '[chronoweave] pre-run checkpoint #14 (auto:pre-run:cargo test --workspace)'],
+          ['t-muted', '   Compiling auth-core v0.4.2'],
+          ['t-err', 'error[E0425]: cannot find value `user_id` in this scope'],
+          ['t-muted', '  --> src/auth/session.rs:84:18'],
+          ['t-warn', '[chronoweave] command failed (exit=101); linked 2 recent edits -> run `cw capsule`']
+        ]
+      },
+      {
+        title: "cw capsule  (or MCP: get_work_capsule)",
+        lines: [
+          ['t-muted', '$ cw capsule'],
+          ['t-ok', '## Work Capsule: auth-core (branch: fix/session-ttl, ~418 / 1200 tokens)'],
+          ['t-err', '- Recent failure: `cargo test --workspace` (exit 101) — error[E0425]: user_id'],
+          ['t-muted', '- Edited before failure: src/auth/session.rs (+12/-4) [claude-code]'],
+          ['t-warn', '- Already-reverted dead ends: src/auth/session.rs (#rev 41 -> #rev 42)'],
+          ['t-muted', '- Latest handoff: "Keep token validation strict; avoid relaxing TTL check"']
+        ]
+      },
+      {
+        title: "cw rollback --dry-run  ->  cw rollback 14",
+        lines: [
+          ['t-muted', '$ cw rollback --dry-run'],
+          ['t-muted', '[dry-run] Target: checkpoint #14 | restored=1 reset_to_head=0 deleted=0 untouched_skipped=0'],
+          ['t-warn', '  restore: src/auth/session.rs'],
+          ['t-muted', '$ cw rollback 14'],
+          ['t-ok', '[chronoweave] safety backup checkpoint #15 (auto:pre-rollback:14)'],
+          ['t-ok', 'Restored 1 file atomically (CRLF/LF bytes exact).']
+        ]
+      }
+    ];
+
+    const installCmdEl = document.getElementById("installCmd");
+    const installNoteEl = document.getElementById("installNote");
+    const copyBtn = document.getElementById("copyInstallBtn");
+
+    document.querySelectorAll("[data-install]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.getAttribute("data-install");
+        const entry = INSTALL_COMMANDS[key];
+        if (!entry) return;
+        document.querySelectorAll("[data-install]").forEach((b) => b.setAttribute("aria-selected", "false"));
+        btn.setAttribute("aria-selected", "true");
+        installCmdEl.textContent = entry.cmd;
+        installNoteEl.textContent = entry.note;
+        copyBtn.textContent = "Copy";
+      });
+    });
+
+    copyBtn.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(installCmdEl.textContent || "");
+        copyBtn.textContent = "Copied";
+        copyBtn.classList.add("is-copied");
+        setTimeout(() => {
+          copyBtn.textContent = "Copy";
+          copyBtn.classList.remove("is-copied");
+        }, 1800);
+      } catch {
+        copyBtn.textContent = "Select & Ctrl+C";
+      }
+    });
+
+    const termTitleEl = document.getElementById("termTitle");
+    const termPreEl = document.getElementById("termPre");
+    const termGifWrap = document.getElementById("termGifWrap");
+
+    function renderStep(idx, animate) {
+      if (idx === 3) {
+        termPreEl.hidden = true;
+        termGifWrap.hidden = false;
+        termTitleEl.textContent = "chronoweave · live CLI recording (v0.6.1)";
+        if (animate) {
+          termGifWrap.classList.remove("is-swapping");
+          void termGifWrap.offsetWidth;
+          termGifWrap.classList.add("is-swapping");
+        }
+        return;
+      }
+
+      const step = WALKTHROUGH_STEPS[idx] || WALKTHROUGH_STEPS[0];
+      termGifWrap.hidden = true;
+      termPreEl.hidden = false;
+      termTitleEl.textContent = step.title;
+      termPreEl.replaceChildren();
+      step.lines.forEach(([cls, text], i) => {
+        const span = document.createElement("span");
+        span.className = cls;
+        span.textContent = text + (i < step.lines.length - 1 ? "\n" : "");
+        termPreEl.appendChild(span);
+      });
+      if (animate) {
+        termPreEl.classList.remove("is-swapping");
+        void termPreEl.offsetWidth;
+        termPreEl.classList.add("is-swapping");
+      }
+    }
+
+    document.querySelectorAll("[data-step]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.getAttribute("data-step") || 0);
+        document.querySelectorAll("[data-step]").forEach((b) => b.setAttribute("aria-selected", "false"));
+        btn.setAttribute("aria-selected", "true");
+        renderStep(idx, true);
+      });
+    });
+
+    renderStep(0, false);
+
+    const revealEls = document.querySelectorAll("[data-reveal]");
+    if ("IntersectionObserver" in window && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      const obs = new IntersectionObserver((entries) => {
+        entries.forEach((entry) => {
+          if (entry.isIntersecting) {
+            entry.target.classList.add("is-visible");
+            obs.unobserve(entry.target);
+          }
+        });
+      }, { threshold: 0.08, rootMargin: "0px 0px -32px 0px" });
+      revealEls.forEach((el) => obs.observe(el));
+    } else {
+      revealEls.forEach((el) => el.classList.add("is-visible"));
+    }
+
+    const hasPaddleToken = Boolean(CW_CONFIG.paddleClientToken);
+    if (hasPaddleToken || window.location.search.includes("_ptxn=")) {
+      if (hasPaddleToken) {
+        const paddleScript = document.createElement("script");
+        paddleScript.src = "https://cdn.paddle.com/paddle/v2/paddle.js";
+        paddleScript.async = true;
+        paddleScript.onload = () => {
+          if (!window.Paddle) return;
+          if (CW_CONFIG.paddleEnv === "sandbox") {
+            window.Paddle.Environment.set("sandbox");
+          }
+          window.Paddle.Initialize({
+            token: CW_CONFIG.paddleClientToken
+          });
+        };
+        document.head.appendChild(paddleScript);
+      }
+    }
+
+    document.querySelectorAll("[data-checkout]").forEach((link) => {
+      const tier = link.getAttribute("data-checkout");
+      const priceId = CW_CONFIG.paddlePrices?.[tier] || "";
+      if (hasPaddleToken && priceId) {
+        link.href = "#pricing";
+        link.addEventListener("click", (event) => {
+          event.preventDefault();
+          if (!window.Paddle?.Checkout) return;
+          window.Paddle.Checkout.open({
+            items: [{ priceId, quantity: tier === "team" ? 5 : 1 }]
+          });
+        });
+        return;
+      }
+
+      let url = CW_CONFIG.proCheckoutUrl;
+      let label = "Pro Lifetime";
+      if (tier === "team") {
+        url = CW_CONFIG.teamCheckoutUrl;
+        label = "Team";
+      } else if (tier === "pro-monthly") {
+        url = CW_CONFIG.proMonthlyCheckoutUrl;
+        label = "Pro Monthly";
+      }
+      if (url) {
+        link.href = url;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+      } else {
+        const subj = encodeURIComponent(`ChronoWeave ${label} License Request`);
+        link.href = `mailto:${CW_CONFIG.supportEmail}?subject=${subj}`;
+      }
+    });
+
+    document.querySelectorAll("[data-support-link]").forEach((el) => {
+      el.href = `mailto:${CW_CONFIG.supportEmail}`;
+    });
+  </script>
+</body>
+</html>
