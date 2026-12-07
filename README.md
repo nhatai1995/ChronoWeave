@@ -158,8 +158,9 @@ cw hook install --client claude-code
 cw hook install --client antigravity
 cw hook install --client cursor
 
-# MCP server configuration (antigravity, claude-code, cursor, generic-json)
+# MCP server configuration (antigravity, claude-code, codex, cursor, generic-json)
 cw mcp install --client claude-code
+cw mcp install --client codex
 cw mcp install --client cursor
 cw mcp install --client generic-json --dry-run
 

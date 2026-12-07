@@ -34,7 +34,7 @@ pub fn install_mcp(
         .map_err(|e| format!("workspace error: {e}"))?;
 
     let args: Vec<String> = match client_low.as_str() {
-        "antigravity" | "generic-json" => match explicit_ws {
+        "antigravity" | "codex" | "generic-json" => match explicit_ws {
             Some(ref root) => vec!["--workspace".to_string(), root_string(root)],
             None => Vec::new(),
         },
@@ -51,10 +51,14 @@ pub fn install_mcp(
         }
         _ => {
             return Err(format!(
-                "unsupported mcp client `{client}` (supported: antigravity, claude-code, cursor, generic-json)"
+                "unsupported mcp client `{client}` (supported: antigravity, claude-code, codex, cursor, generic-json)"
             ));
         }
     };
+
+    if client_low == "codex" {
+        return install_codex_mcp(&mcp_cmd, &args, dry_run);
+    }
 
     let server_entry = json!({
         "command": mcp_cmd,
@@ -172,4 +176,61 @@ pub(crate) fn find_mcp_exe_absolute() -> Option<PathBuf> {
 
 fn root_string(path: &Path) -> String {
     dunce::simplified(path).to_string_lossy().into_owned()
+}
+
+fn codex_config_path() -> Result<PathBuf, String> {
+    if let Some(custom) = std::env::var_os("CODEX_HOME") {
+        if !custom.is_empty() {
+            return Ok(PathBuf::from(custom).join("config.toml"));
+        }
+    }
+    Ok(user_home_dir()?.join(".codex").join("config.toml"))
+}
+
+fn install_codex_mcp(mcp_cmd: &str, args: &[String], dry_run: bool) -> Result<(), String> {
+    let target = codex_config_path()?;
+    let mut root: toml::Table = if target.exists() {
+        let raw = std::fs::read_to_string(&target)
+            .map_err(|e| format!("read `{}` failed: {e}", target.display()))?;
+        if raw.trim().is_empty() {
+            toml::Table::new()
+        } else {
+            toml::from_str(&raw)
+                .map_err(|e| format!("invalid TOML in `{}`: {e}", target.display()))?
+        }
+    } else {
+        toml::Table::new()
+    };
+
+    let servers_val = root
+        .entry("mcp_servers".to_string())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let servers = servers_val.as_table_mut().ok_or_else(|| {
+        format!(
+            "`mcp_servers` in `{}` is not a TOML table",
+            target.display()
+        )
+    })?;
+
+    let mut entry = toml::Table::new();
+    entry.insert(
+        "command".to_string(),
+        toml::Value::String(mcp_cmd.to_string()),
+    );
+    entry.insert(
+        "args".to_string(),
+        toml::Value::Array(args.iter().cloned().map(toml::Value::String).collect()),
+    );
+    servers.insert("chronoweave".to_string(), toml::Value::Table(entry));
+
+    let rendered = toml::to_string_pretty(&root).map_err(|e| e.to_string())?;
+    if dry_run {
+        println!("[dry-run] Target: {}", target.display());
+        println!("{rendered}");
+        return Ok(());
+    }
+
+    write_atomic_with_backup(&target, format!("{rendered}\n").as_bytes())?;
+    println!("Installed ChronoWeave MCP server into {}", target.display());
+    Ok(())
 }

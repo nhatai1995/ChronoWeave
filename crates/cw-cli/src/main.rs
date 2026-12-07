@@ -252,7 +252,7 @@ enum HookAction {
 
 #[derive(Subcommand)]
 enum McpAction {
-    /// Installs chronoweave-mcp into an MCP client config (antigravity, claude-code, cursor, generic-json).
+    /// Installs chronoweave-mcp into an MCP client config (antigravity, claude-code, codex, cursor, generic-json).
     Install {
         #[arg(long)]
         client: String,
