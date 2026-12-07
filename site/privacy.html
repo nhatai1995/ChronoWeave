@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Privacy Policy — ChronoWeave</title>
+  <link rel="canonical" href="https://chronoweave.devry.online/privacy.html" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a href="./index.html" class="brand">
+        <span class="brand-mark" aria-hidden="true">cw</span>
+        <span>ChronoWeave</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary navigation">
+        <a href="./index.html#workflow">How it works</a>
+        <a href="./index.html#pricing">Pricing</a>
+        <a href="https://github.com/nhatai1995/ChronoWeave" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+      <div class="header-actions">
+        <a href="./index.html" class="btn btn-secondary btn-sm">Back to Home</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="legal-main">
+    <div class="container">
+      <article class="legal-article">
+        <h1>Privacy Policy</h1>
+        <p class="legal-updated">Last updated: December 7, 2026</p>
+
+        <p>
+          ChronoWeave is designed to run 100% locally and offline. This Privacy Policy explains what happens (and what does not happen) when you run the software or purchase a commercial license.
+        </p>
+
+        <h2>1. Software Telemetry (None)</h2>
+        <p>
+          Neither ChronoWeave Core (<code>cw</code>, <code>chronoweave-daemon</code>, <code>chronoweave-mcp</code>) nor ChronoWeave Pro (<code>cw-pro</code>) sends analytics, usage telemetry, source code, terminal logs, or license check-ins over the network.
+        </p>
+        <ul>
+          <li>All workspaces, checkpoints, SQLite causal graphs, and audit logs remain strictly on your local disk under <code>CW_DATA_DIR</code>.</li>
+          <li>Offline Ed25519 license verification runs locally in memory with zero HTTP requests.</li>
+          <li>Optional local semantic embeddings communicate exclusively with loopback Ollama endpoints (<code>127.0.0.1</code> / <code>localhost</code> / <code>[::1]</code>) configured by you.</li>
+        </ul>
+
+        <h2>2. Website &amp; Static Hosting</h2>
+        <p>
+          This documentation and landing website does not set advertising cookies or run third-party behavioral tracking scripts. Standard edge server access logs (such as IP address and request timestamp) may be processed temporarily by our hosting provider (Cloudflare Pages / GitHub Pages) for DDoS protection and delivery.
+        </p>
+
+        <h2>3. Purchases &amp; Billing Data</h2>
+        <p>
+          When you purchase a ChronoWeave Pro or Team license, payment details (credit card, billing address, tax ID) are collected and processed directly by our Merchant of Record, Paddle.com, under the <a href="https://www.paddle.com/legal/privacy" style="text-decoration:underline;">Paddle Privacy Notice</a>. We receive only the order information required to issue and deliver your signed offline license file (holder name, billing email, tier, seat count, and transaction ID).
+        </p>
+
+        <h2>4. Support Communications</h2>
+        <p>
+          If you email <a href="mailto:contact@devry.online" style="text-decoration:underline;">contact@devry.online</a>, DEVRY TECH CO., LTD (DEVRY TECHNOLOGY COMPANY LIMITED, Tax ID: <code>048095006829</code>, Thon Phu Hoa 2, Xa Ba Na, TP. Da Nang, Vietnam) uses your email address and message solely to respond to your support or refund request.
+        </p>
+
+        <h2>5. Your Rights</h2>
+        <p>
+          You may request access to, correction of, or deletion of the personal data we hold about you (order and support records) by emailing <a href="mailto:contact@devry.online" style="text-decoration:underline;">contact@devry.online</a>. We respond within 30 days. Requests concerning payment data held by Paddle can also be sent to Paddle directly.
+        </p>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>ChronoWeave &copy; 2026 DEVRY TECH CO., LTD</div>
+      <div class="footer-links">
+        <a href="./index.html">Home</a>
+        <a href="./terms.html">Terms</a>
+        <a href="./privacy.html">Privacy</a>
+        <a href="./refund.html">Refund Policy</a>
+        <a href="mailto:contact@devry.online">Support</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>
