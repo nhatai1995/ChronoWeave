@@ -89,3 +89,32 @@ Sau slice 1: `kit:architect` kiểm khung (lưu trữ, ranh giới module, kiể
 8. Slice 4: UPDATE `workspaces.root_path` trong DB fork, và fail nếu `checkpoint_truncate_with_retry` trả false.
 9. Slice 5: `CachePath` cho cache ripgrep (guard hai chiều, không `remove_dir_all`), `mức: quan trọng`.
 10. Fixture thêm path `.GIT/x` và assert `skipped.unsafe_path`. Ghi chú: commit gốc được checkout nguyên khối, chỉ dựa vào `core.protectNTFS`.
+
+## Slice 2 — thiết kế đã chọn (2026-12-08)
+Làm mục 1–7 và 10 ở trên, cộng bước 4. Mục 8–9 để lại cho slice 4–5.
+- **Một lần đọc history:** `git log --first-parent --diff-merges=first-parent --raw -z` → `Vec<CommitPlan>` lúc mở corpus. Từ đó có luôn ước lượng cho D5: `estimate = Σ(written+deleted) + 0,525 × số commit có ghi` (35% × trung bình 1,5 lệnh). `planned = min(target, max(estimate, 1))`, decile và mốc snapshot tính theo `planned`.
+- **Mỗi commit còn 1 lần spawn git** (`restore`). `assert_scratch_git_dir` chạy lúc clone và mỗi lần đóng segment, thay vì mỗi commit.
+- **Segment:** đóng khi dirty ≥ 1.500 hoặc đủ 100 commit. Khi đóng thì chạy `create_checkpoint` (kiểm AC-SAFE-09 trước), rồi `reset --mixed`. Lúc finish tạo checkpoint cho segment đang mở. Báo cáo ghi chỉ số commit (index), không ghi SHA.
+- **Probe** chạy tại mỗi mốc decile, không dùng RNG (nên không làm lệch dòng event), mỗi loại 10 lần: `probe_fts` (3 từ khoá), `probe_timeline` (limit 50), `probe_capsule` (nonce cố định), `probe_record_tx` (transaction rồi rollback). Sau probe, nếu số `file_revisions` khác trước probe thì báo lỗi `Invariant`.
+- **Latency:** `capture_file_revision/first_touch` (path chưa có revision, cw-core spawn git để lấy baseline) tách khỏi `/repeat`. Thêm `git_apply_commit` và `create_checkpoint`.
+- **results.json schema 2:** số đo toàn DB ở top-level, phần riêng từng corpus nằm trong `corpora[]`.
+
+Rủi ro / đã cân nhắc & loại bỏ:
+- Ước lượng lệch thì decile cuối hơi dư hoặc thiếu. Chấp nhận, và báo cả `estimated_events` lẫn `planned_events`. Đã loại cách chạy khô (dry-run) RNG để đếm chính xác, vì tốn gấp đôi.
+- Path chứa byte `\x01` có thể làm vỡ parser `git log`. Vì vậy parse tuần tự theo token NUL (header → meta → path) chứ không split theo `\x01`.
+- Bỏ assert mỗi commit nên an toàn chỉ còn dựa vào env `GIT_*` đã xoá (bước này đặt một lần cho cả process), cộng assert ở các điểm mutate lớn (checkout gốc, reset, checkpoint).
+- Probe có thể ghi DB (capsule hoặc timeline có side effect): đã kiểm, compiler.rs và query_timeline không có INSERT/UPDATE. Thêm invariant đếm row và test determinism khi có probe.
+- Checkpoint thêm dòng vào DB nên `db_row_counts` đổi so với baseline slice 1. Đây là thay đổi chủ ý (schema 2).
+
+## Kết quả slice 2 (2026-12-08)
+- Xong mục 1–7, 10 và bước 4. Unit 37, e2e 8 pass; clippy workspace sạch.
+- Smoke thật trên Rydex (seed 1, 2 lần): 5.052 event, ước lượng D5 là 5.046 (lệch 0,1%). Cả hai lần cho cùng `event_stream_hash`, cùng `db_row_counts` và cùng 6 segment (6 checkpoint, không lần nào chạm cap). Probe không để lại revision nào. HEAD, index và status của Rydex không đổi.
+- Probe theo decile (p95): FTS tăng từ 2,3 ms lên 11,6 ms khi DB lớn dần (khoảng 5 lần), timeline 3 → 5 ms, capsule 50–110 ms (nhiễu lớn), `record_tx` khoảng 0,3 ms.
+- **Throughput chưa đạt.** Mỗi lần chạy mất 152–162 s, khoảng 32 event/s, trong khi slice 1 là 141 s. Số lần spawn git của bench giảm từ 3 xuống 1 mỗi commit, nhưng phần tốn nhất nằm ở chỗ khác:
+  - `first_touch`: cw-core spawn git để đọc baseline HEAD, p50 31 ms × 1.363 lần ≈ 43 s.
+  - `git restore`: p50 34 ms × 548 ≈ 19 s.
+  - `repeat`: p50 5 ms × 3.397 ≈ 18 s.
+  - Probe cộng checkpoint thêm khoảng 10 s.
+  - Phần còn lại là nhiễu máy (hai lần chạy cùng seed lệch nhau 10 s).
+- Đòn bẩy còn lại: đường daemon batch (`capture_file_revisions_batch`: 1 `ls-tree` + `cat-file --batch` cho cả lô, slice 5) và cache nội dung để pass ≥ 2 không cần `git restore` (slice 6). Budget 10 phút cho quick sẽ đánh giá lại ở slice 5.
+- Trước khi slice 3 nối `write_file` vào luồng chạy: `is_safe_corpus_path` phải từ chối thêm tên thiết bị Windows (`CON`, `NUL`, `COM1`…). Gợi ý này đến từ security review slice 2.

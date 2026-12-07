@@ -1,6 +1,7 @@
 //! Thin wrappers over the `git` CLI. The process environment is sanitized by
-//! [`crate::safety::apply_git_environment`] before any of these run, and every mutating call
-//! asserts it is operating on the scratch clone (AC-SAFE-06).
+//! [`crate::safety::apply_git_environment`] before any of these run (AC-SAFE-06). Clone, checkout
+//! and reset assert they operate on the scratch clone; the per-commit `restore_worktree` relies on
+//! the asserts at open and every segment close, plus `.git`-filtered paths and the ceiling dir.
 
 use std::io::Write;
 use std::path::Path;
@@ -87,12 +88,6 @@ pub fn assert_scratch_git_dir(repo: &ScratchPath) -> BenchResult<()> {
     )))
 }
 
-/// Oldest-first first-parent history of HEAD.
-pub fn first_parent_commits(repo: &Path) -> BenchResult<Vec<String>> {
-    let raw = run(repo, &["rev-list", "--first-parent", "--reverse", "HEAD"])?;
-    Ok(String::from_utf8_lossy(&raw).lines().map(str::to_string).collect())
-}
-
 pub fn checkout_detached(repo: &ScratchPath, sha: &str) -> BenchResult<()> {
     assert_scratch_git_dir(repo)?;
     run(repo.as_path(), &["checkout", "-q", "-f", "--detach", sha]).map(|_| ())
@@ -113,39 +108,66 @@ pub struct TreeChange {
     pub deleted: bool,
 }
 
-/// `git diff-tree -r -z --no-renames --raw a b`, parsed.
-pub fn diff_tree(repo: &Path, from: &str, to: &str) -> BenchResult<Vec<TreeChange>> {
-    let raw = run(repo, &["diff-tree", "-r", "-z", "--no-renames", "--raw", from, to])?;
-    parse_raw_diff(&raw)
+/// One first-parent commit with its changes against its first parent (the root: against nothing).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoggedCommit {
+    pub sha: String,
+    pub changes: Vec<TreeChange>,
 }
 
-fn parse_raw_diff(raw: &[u8]) -> BenchResult<Vec<TreeChange>> {
-    let fields: Vec<&[u8]> = raw.split(|b| *b == 0).filter(|f| !f.is_empty()).collect();
-    let mut changes = Vec::with_capacity(fields.len() / 2);
-    for pair in fields.chunks(2) {
-        let [meta, path] = pair else {
-            return Err(BenchError::Git("diff-tree output has a dangling field".into()));
-        };
-        let meta = String::from_utf8_lossy(meta);
-        let parts: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
-        let [_, new_mode, _, _, status] = parts.as_slice() else {
-            return Err(BenchError::Git(format!("unexpected diff-tree record `{meta}`")));
-        };
-        changes.push(TreeChange {
-            path: String::from_utf8_lossy(path).into_owned(),
-            new_mode: (*new_mode).to_string(),
-            deleted: status.starts_with('D'),
-        });
+/// Oldest-first first-parent history of HEAD with every commit's raw diff, in one git call.
+pub fn first_parent_log(repo: &Path) -> BenchResult<Vec<LoggedCommit>> {
+    let args = ["log", "--first-parent", "--reverse", "--diff-merges=first-parent", "--no-renames",
+        "--raw", "-z", "--format=%x01%H", "HEAD"];
+    parse_log(&run(repo, &args)?)
+}
+
+/// Parses NUL-separated tokens in order (header, then meta/path pairs). Paths are consumed by
+/// position, never matched, so a path containing `\x01` or a newline cannot fake a header.
+fn parse_log(raw: &[u8]) -> BenchResult<Vec<LoggedCommit>> {
+    let mut commits: Vec<LoggedCommit> = Vec::new();
+    let mut tokens = raw.split(|b| *b == 0);
+    while let Some(token) = tokens.next() {
+        let token = token.strip_prefix(b"\n").unwrap_or(token);
+        if token.is_empty() {
+            continue;
+        }
+        if let Some(sha) = token.strip_prefix(b"\x01") {
+            let sha = String::from_utf8_lossy(sha).into_owned();
+            commits.push(LoggedCommit { sha, changes: Vec::new() });
+            continue;
+        }
+        // Output ends with NUL, so a missing path shows up as one final empty token.
+        let path = tokens.next().filter(|p| !p.is_empty())
+            .ok_or_else(|| BenchError::Git("git log output has a dangling record".into()))?;
+        let commit = commits.last_mut().ok_or_else(|| BenchError::Git("git log record before any commit".into()))?;
+        commit.changes.push(parse_change(token, path)?);
     }
-    Ok(changes)
+    Ok(commits)
+}
+
+fn parse_change(meta: &[u8], path: &[u8]) -> BenchResult<TreeChange> {
+    let meta = String::from_utf8_lossy(meta);
+    let Some(fields) = meta.strip_prefix(':') else {
+        return Err(BenchError::Git(format!("unexpected git log record `{meta}`")));
+    };
+    let parts: Vec<&str> = fields.split(' ').collect();
+    let [_, new_mode, _, _, status] = parts.as_slice() else {
+        return Err(BenchError::Git(format!("unexpected git log record `{meta}`")));
+    };
+    Ok(TreeChange {
+        path: String::from_utf8_lossy(path).into_owned(),
+        new_mode: (*new_mode).to_string(),
+        deleted: status.starts_with('D'),
+    })
 }
 
 /// Lets git itself write `paths` as they are in `sha` (real EOL/attribute handling), worktree only.
+/// Hot path (once per commit): the caller asserts the clone at open and at every segment close.
 pub fn restore_worktree(repo: &ScratchPath, sha: &str, paths: &[String]) -> BenchResult<()> {
     if paths.is_empty() {
         return Ok(());
     }
-    assert_scratch_git_dir(repo)?;
     let source = format!("--source={sha}");
     let args = ["restore", source.as_str(), "--worktree", "--pathspec-from-file=-", "--pathspec-file-nul"];
     let stdin = paths.join("\0").into_bytes();
@@ -157,13 +179,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_raw_diff_with_spaces_and_deletes() {
-        let raw = b":100644 100644 aaa bbb M\0src/a file.rs\0:100644 000000 ccc 000 D\0old.txt\0";
-        let changes = parse_raw_diff(raw).expect("parse");
-        assert_eq!(changes.len(), 2);
-        assert_eq!(changes[0].path, "src/a file.rs");
-        assert!(!changes[0].deleted);
-        assert!(changes[1].deleted);
-        assert_eq!(changes[1].new_mode, "000000");
+    fn parses_log_with_empty_commits_spaces_and_deletes() {
+        let raw = b"\x01aaa\0\x01bbb\0\n:100644 100644 a1 b1 M\0src/a file.rs\0:100644 000000 c1 00 D\0old.txt\0\x01ccc\0";
+        let commits = parse_log(raw).expect("parse");
+        let shas: Vec<&str> = commits.iter().map(|c| c.sha.as_str()).collect();
+        assert_eq!(shas, ["aaa", "bbb", "ccc"]);
+        assert!(commits[0].changes.is_empty());
+        assert_eq!(commits[1].changes.len(), 2);
+        assert_eq!(commits[1].changes[0].path, "src/a file.rs");
+        assert!(!commits[1].changes[0].deleted);
+        assert!(commits[1].changes[1].deleted);
+        assert_eq!(commits[1].changes[1].new_mode, "000000");
+    }
+
+    #[test]
+    fn a_path_that_looks_like_a_header_stays_a_path() {
+        let raw = b"\x01aaa\0\n:000000 100644 00 a1 A\0\x01evil\0";
+        let commits = parse_log(raw).expect("parse");
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].changes[0].path, "\x01evil");
+    }
+
+    #[test]
+    fn dangling_meta_is_an_error() {
+        assert!(parse_log(b"\x01aaa\0\n:000000 100644 00 a1 A\0").is_err());
     }
 }

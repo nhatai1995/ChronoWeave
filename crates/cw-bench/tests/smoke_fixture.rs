@@ -26,7 +26,7 @@ fn commit_all(repo: &Path, msg: &str) {
     git(repo, &["commit", "-q", "-m", msg]);
 }
 
-/// c1 base; c2 edit+create; c3 delete+edit; c4 symlink+gitlink; c5 edit.
+/// c1 base; c2 edit+create; c3 delete+edit; c4 symlink+gitlink; c4b `.GIT/x`; c5 edit (drops `.GIT/x`).
 fn build_fixture(repo: &Path) {
     fs::create_dir_all(repo.join("dir with space")).expect("mkdir");
     git(repo, &["init", "-q"]);
@@ -45,8 +45,37 @@ fn build_fixture(repo: &Path) {
     let head = git(repo, &["rev-parse", "HEAD"]);
     git(repo, &["update-index", "--add", "--cacheinfo", &format!("160000,{head},sub")]);
     git(repo, &["commit", "-q", "-m", "c4"]);
+    add_dotgit_commit(repo, &target);
     fs::write(repo.join("a.txt"), "one\ntwo\nthree\n").expect("write");
     commit_all(repo, "c5");
+}
+
+/// A commit adding `.GIT/x`. Git refuses that path in the index under any config, so the tree is
+/// built with `mktree`; the index keeps the old tree, so the next commit deletes the path again.
+fn add_dotgit_commit(repo: &Path, blob: &str) {
+    let subtree = git_stdin(repo, &["mktree"], &format!("100644 blob {blob}\tx\n"));
+    let listing = git(repo, &["ls-tree", "HEAD"]);
+    let tree = git_stdin(repo, &["mktree"], &format!("{listing}\n040000 tree {subtree}\t.GIT\n"));
+    let commit = git(repo, &["commit-tree", &tree, "-p", "HEAD", "-m", "c4b"]);
+    git(repo, &["reset", "-q", "--soft", &commit]);
+}
+
+fn git_stdin(repo: &Path, args: &[&str], input: &str) -> String {
+    use std::io::Write as _;
+    let mut child = Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn git");
+    child.stdin.take().expect("stdin").write_all(input.as_bytes()).expect("write stdin");
+    let out = child.wait_with_output().expect("wait git");
+    assert!(out.status.success(), "git {args:?} failed");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
 struct Fixture {
@@ -102,15 +131,20 @@ fn ac_safe_05_ac_safe_06_ac_safe_12_replays_fixture_deterministically_without_to
 
     let r1 = read_results(&out1);
     let r2 = read_results(&out2);
-    let replay = &r1["replay"];
-    assert_eq!(replay["stopped_reason"], "history_exhausted");
-    assert_eq!(replay["mix"]["real_edit"], 4, "a.txt x2, c.txt create, b.ts edit");
-    assert_eq!(replay["mix"]["real_delete"], 1);
-    assert_eq!(replay["skipped"]["symlink"], 1);
-    assert_eq!(replay["skipped"]["gitlink"], 1);
-    assert_eq!(replay["db_row_counts"]["file_revisions"], 5);
-    assert_eq!(replay["event_stream_hash"], r2["replay"]["event_stream_hash"]);
-    assert_eq!(replay["db_row_counts"], r2["replay"]["db_row_counts"]);
+    assert_eq!(r1["schema"], 2);
+    assert_eq!(r1["stopped_reason"], "history_exhausted");
+    let corpus = &r1["corpora"][0];
+    assert_eq!(corpus["commits_replayed"], 5);
+    assert_eq!(corpus["mix"]["real_edit"], 4, "a.txt x2, c.txt create, b.ts edit");
+    assert_eq!(corpus["mix"]["real_delete"], 1);
+    assert_eq!(corpus["skipped"]["symlink"], 1);
+    assert_eq!(corpus["skipped"]["gitlink"], 1);
+    assert_eq!(corpus["skipped"]["unsafe_path"], 2, "`.GIT/x` add (c4b) and delete (c5) are counted, never applied");
+    // Probes ran (and rolled back): still exactly the 5 replayed revisions.
+    assert_eq!(r1["db_row_counts"]["file_revisions"], 5);
+    assert_eq!(r1["event_stream_hash"], r2["event_stream_hash"]);
+    assert_eq!(r1["db_row_counts"], r2["db_row_counts"]);
+    assert_eq!(corpus["segments"], r2["corpora"][0]["segments"]);
     assert!(out1.join("summary.md").exists());
     assert_no_corpus_leak(&fx, &out1, &head_before);
 
@@ -121,6 +155,27 @@ fn ac_safe_05_ac_safe_06_ac_safe_12_replays_fixture_deterministically_without_to
     assert_eq!(git(&fx.source, &["--no-optional-locks", "status", "--porcelain"]), "");
     let leftovers: Vec<_> = fs::read_dir(&fx.scratch_base).expect("read").collect();
     assert!(leftovers.is_empty(), "scratch dir must be cleaned up");
+}
+
+#[test]
+fn deciles_follow_the_estimate_and_carry_probes_and_a_final_checkpoint() {
+    let fx = fixture();
+    let out = fx.root.join("out");
+    let result = run_bench(&fx, &out);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let r = read_results(&out);
+    // D5: history is far shorter than the 1000-event target, so deciles cover the estimate.
+    assert_eq!(r["planned_events"], r["estimated_events"]);
+    assert!(r["planned_events"].as_u64().expect("planned") < 1000);
+    for op in ["probe_fts", "probe_timeline", "probe_capsule", "probe_record_tx", "git_apply_commit"] {
+        let by_decile = r["latency"][op]["by_decile"].as_array().unwrap_or_else(|| panic!("{op} missing"));
+        assert_eq!(by_decile.len(), 10, "{op}");
+        assert!(!by_decile[0].is_null(), "{op} has a first-decile sample");
+    }
+    let segments = r["corpora"][0]["segments"].as_array().expect("segments");
+    assert_eq!(segments.len(), 1, "one segment, checkpointed at finish");
+    assert_eq!((segments[0]["first_commit"].as_u64(), segments[0]["last_commit"].as_u64()), (Some(1), Some(5)));
+    assert_eq!(r["db_row_counts"]["checkpoints"], 1);
 }
 
 /// AC-SAFE-12: results carry aggregates only — no corpus paths, file names, or the private HEAD SHA.

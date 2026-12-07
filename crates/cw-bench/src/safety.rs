@@ -230,6 +230,25 @@ impl ScratchPath {
     pub fn as_path(&self) -> &Path {
         &self.0
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(path: PathBuf) -> Self {
+        Self(path)
+    }
+}
+
+/// AC-SAFE-09: before `create_checkpoint`/`rollback_checkpoint`, the workspace root must lie
+/// inside the scratch dir and be exactly the root the scratch DB recorded for that workspace.
+pub fn check_checkpoint_root(scratch_root: &Path, root: &Path, db_root: &str) -> BenchResult<()> {
+    let root = canonicalize_lenient(root)?;
+    if !is_within(&root, &canonicalize_lenient(scratch_root)?) {
+        return Err(unsafe_err(format!("checkpoint root {} is outside the scratch dir", root.display())));
+    }
+    let recorded = canonicalize_lenient(Path::new(db_root))?;
+    if !(is_within(&root, &recorded) && is_within(&recorded, &root)) {
+        return Err(unsafe_err(format!("checkpoint root {} differs from the DB workspace root", root.display())));
+    }
+    Ok(())
 }
 
 /// A fresh, uniquely named temp dir owned by this run, marked with a nonce for safe cleanup.
@@ -540,5 +559,31 @@ mod tests {
         assert_eq!(value_of("core.fsmonitor").as_deref(), Some("false"));
         assert_eq!(value_of("core.symlinks").as_deref(), Some("false"));
         assert_eq!(value_of("core.protectNTFS").as_deref(), Some("true"));
+    }
+
+    #[test]
+    fn ac_safe_09_checkpoint_root_outside_scratch_is_refused() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let scratch = tmp.path().join("scratch");
+        let other = tmp.path().join("other");
+        fs::create_dir_all(&scratch).expect("mkdir");
+        fs::create_dir_all(&other).expect("mkdir");
+        let db_root = other.display().to_string();
+        assert!(matches!(check_checkpoint_root(&scratch, &other, &db_root), Err(BenchError::Unsafe(_))));
+    }
+
+    #[test]
+    fn ac_safe_09_checkpoint_root_must_match_db_root() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let worktree = tmp.path().join("worktree");
+        let sibling = tmp.path().join("sibling");
+        fs::create_dir_all(&worktree).expect("mkdir");
+        fs::create_dir_all(&sibling).expect("mkdir");
+        let sibling_root = sibling.display().to_string();
+        assert!(matches!(check_checkpoint_root(tmp.path(), &worktree, &sibling_root), Err(BenchError::Unsafe(_))));
+        let parent_root = tmp.path().display().to_string();
+        assert!(check_checkpoint_root(tmp.path(), &worktree, &parent_root).is_err(), "a parent is not the same root");
+        let same = worktree.display().to_string();
+        assert!(check_checkpoint_root(tmp.path(), &worktree, &same).is_ok());
     }
 }

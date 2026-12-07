@@ -7,10 +7,12 @@ pub mod corpus;
 pub mod gitcmd;
 pub mod measure;
 pub mod noise;
+pub mod probe;
 pub mod replay;
 pub mod report;
 pub mod rng;
 pub mod safety;
+pub mod store;
 
 use std::fmt;
 use std::io;
@@ -21,6 +23,8 @@ pub enum BenchError {
     Unsafe(String),
     Git(String),
     Io(io::Error),
+    /// A measurement broke an invariant it relies on (e.g. a read probe changed the DB).
+    Invariant(String),
     Db(rusqlite::Error),
     Usage(String),
 }
@@ -31,6 +35,7 @@ impl fmt::Display for BenchError {
             Self::Unsafe(msg) => write!(f, "refused (safety): {msg}"),
             Self::Git(msg) => write!(f, "git: {msg}"),
             Self::Io(e) => write!(f, "io: {e}"),
+            Self::Invariant(msg) => write!(f, "invariant broken: {msg}"),
             Self::Db(e) => write!(f, "sqlite: {e}"),
             Self::Usage(msg) => write!(f, "usage: {msg}"),
         }

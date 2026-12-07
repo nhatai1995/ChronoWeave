@@ -46,6 +46,8 @@ pub struct RunReport {
     pub synthetic_components: Vec<String>,
     pub machine: Machine,
     pub bytes_per_event: BytesPerEvent,
+    /// Whole-store measurements at top level; per-corpus parts under `corpora`.
+    #[serde(flatten)]
     pub replay: ReplayOutcome,
 }
 
@@ -62,7 +64,7 @@ impl RunReport {
     pub fn new(meta: RunMeta, replay: ReplayOutcome) -> Self {
         let bytes_per_event = per_event(&replay);
         Self {
-            schema: 1,
+            schema: 2,
             tier: meta.tier,
             seed: meta.seed,
             target_events: meta.target_events,
@@ -107,10 +109,14 @@ fn mib(bytes: u64) -> f64 {
 fn render_summary(report: &RunReport) -> String {
     let r = &report.replay;
     let mut md = String::new();
-    let _ = writeln!(md, "# cw-bench — {} ({:?}, seed {})\n", r.corpus, report.tier, report.seed);
-    let _ = writeln!(md, "Events: **{}** / target {} — stopped: `{}` — {:.1} s", r.events, report.target_events, r.stopped_reason, report.wall_seconds);
-    let _ = writeln!(md, "Commits replayed: {}/{} — segments: {} — synthetic: {}\n", r.commits_replayed, r.commits_total, r.segments, report.synthetic_components.join(", "));
-    let _ = writeln!(md, "Mix: edit {} · delete {} · cmd {} · no-op {} · sessions {}\n", r.mix.real_edit, r.mix.real_delete, r.mix.cmd_noise, r.mix.unchanged_noop, r.mix.sessions);
+    let _ = writeln!(md, "# cw-bench ({:?}, seed {})\n", report.tier, report.seed);
+    let _ = writeln!(md, "Events: **{}** / target {} (estimated {}, deciles over {}) — stopped: `{}` — {:.1} s\n",
+        r.events, report.target_events, r.estimated_events, r.planned_events, r.stopped_reason, report.wall_seconds);
+    for c in &r.corpora {
+        let _ = writeln!(md, "## Corpus `{}`\n", c.corpus);
+        let _ = writeln!(md, "Commits replayed: {}/{} — segments: {} — synthetic: {}\n", c.commits_replayed, c.commits_total, c.segments.len(), report.synthetic_components.join(", "));
+        let _ = writeln!(md, "Mix: edit {} · delete {} · cmd {} · no-op {} · sessions {}\n", c.mix.real_edit, c.mix.real_delete, c.mix.cmd_noise, c.mix.unchanged_noop, c.mix.sessions);
+    }
     render_storage(&mut md, report);
     render_latency(&mut md, r);
     md
