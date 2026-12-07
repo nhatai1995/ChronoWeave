@@ -144,7 +144,7 @@ model = "nomic-embed-text"
 timeout_ms = 1500
 ```
 
-*(Only loopback `http://127.0.0.1`, `localhost`, or `[::1]` URLs are accepted; all text is redacted before embedding.)*
+*(Only loopback `http://127.0.0.1`, `localhost`, or `[::1]` URLs are accepted; all text is redacted before embedding. Semantic results require cosine similarity `>= 0.20`. Note: `[semantic]` in `config.toml` requires ChronoWeave `v0.5.0+` — older `v0.4.x` releases enforce strict config validation and reject unknown sections.)*
 
 ```bash
 

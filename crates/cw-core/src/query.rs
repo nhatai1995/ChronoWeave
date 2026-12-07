@@ -10,9 +10,11 @@ use crate::compiler::{
     compile_capsule, egress_redact, estimate_tokens, sanitize_branch_name, CompileOptions,
 };
 use crate::config::SemanticConfig;
-use crate::db::{normalize_rel_path, search_memory};
+use crate::db::{normalize_rel_path, search_memory_filtered};
 use crate::graph::WorkspaceInfo;
-use crate::semantic::{count_workspace_embeddings, ollama_embed, search_semantic_embeddings};
+use crate::semantic::{
+    count_workspace_embeddings, ollama_embed, search_semantic_embeddings_filtered,
+};
 
 const MAX_TIMELINE_LIMIT: usize = 500;
 const MAX_SEARCH_LIMIT: usize = 200;
@@ -763,27 +765,54 @@ pub fn query_hybrid_search_hits(
     }
 
     let cutoff = cutoff_ms(query.now_ms, query.since_hours);
+    let entity_type_filter = match query.kind {
+        SearchKindFilter::All => None,
+        SearchKindFilter::FileRev => Some("file_rev"),
+        SearchKindFilter::Cmd => Some("cmd"),
+        SearchKindFilter::Handoff => Some("handoff"),
+    };
     let fetch_limit = limit.saturating_mul(4).clamp(50, 500);
-    let fts_raw = search_memory(conn, workspace_id, trimmed, fetch_limit)?;
+    let fts_raw = search_memory_filtered(
+        conn,
+        workspace_id,
+        trimmed,
+        entity_type_filter,
+        cutoff,
+        fetch_limit,
+    )?;
 
-    // Track RRF scores, source provenance, and raw content keyed by (entity_type, entity_id).
+    // Track RRF scores, source provenance, metadata, and raw content keyed by (entity_type, entity_id).
     struct Candidate {
         content: String,
+        created_at_ms: Option<i64>,
+        source: Option<String>,
         rrf_score: f64,
         from_fts: bool,
         from_semantic: bool,
     }
     let mut merged: HashMap<(String, i64), Candidate> = HashMap::new();
+    let mut fts_rank = 0usize;
 
-    for (idx, (entity_type, entity_id, content)) in fts_raw.into_iter().enumerate() {
+    for (entity_type, entity_id, content) in fts_raw {
         if !query.kind.matches(&entity_type) {
             continue;
         }
-        let rank_score = 1.0 / (RRF_K + (idx + 1) as f64);
+        let (created_at_ms, source) =
+            lookup_entity_meta(conn, workspace_id, &entity_type, entity_id)?;
+        if let Some(min_ts) = cutoff {
+            match created_at_ms {
+                Some(ts) if ts >= min_ts => {}
+                _ => continue,
+            }
+        }
+        fts_rank += 1;
+        let rank_score = 1.0 / (RRF_K + fts_rank as f64);
         let entry = merged
             .entry((entity_type, entity_id))
             .or_insert_with(|| Candidate {
                 content,
+                created_at_ms,
+                source,
                 rrf_score: 0.0,
                 from_fts: false,
                 from_semantic: false,
@@ -811,29 +840,43 @@ pub fn query_hybrid_search_hits(
         } else {
             match ollama_embed(semantic_cfg, trimmed) {
                 Ok(qvec) => {
-                    let sem_hits = search_semantic_embeddings(
+                    let sem_hits = search_semantic_embeddings_filtered(
                         conn,
                         workspace_id,
                         &semantic_cfg.model,
                         &qvec,
+                        entity_type_filter,
                         fetch_limit,
                     )?;
                     semantic_used = true;
-                    for (idx, (entity_type, entity_id, _sim)) in sem_hits.into_iter().enumerate() {
+                    let mut sem_rank = 0usize;
+                    for (entity_type, entity_id, _sim) in sem_hits {
                         if !query.kind.matches(&entity_type) {
                             continue;
                         }
-                        let rank_score = 1.0 / (RRF_K + (idx + 1) as f64);
                         if let Some(existing) = merged.get_mut(&(entity_type.clone(), entity_id)) {
-                            existing.rrf_score += rank_score;
+                            sem_rank += 1;
+                            existing.rrf_score += 1.0 / (RRF_K + sem_rank as f64);
                             existing.from_semantic = true;
                         } else if let Some(content) =
                             lookup_fts_content(conn, workspace_id, &entity_type, entity_id)?
                         {
+                            let (created_at_ms, source) =
+                                lookup_entity_meta(conn, workspace_id, &entity_type, entity_id)?;
+                            if let Some(min_ts) = cutoff {
+                                match created_at_ms {
+                                    Some(ts) if ts >= min_ts => {}
+                                    _ => continue,
+                                }
+                            }
+                            sem_rank += 1;
+                            let rank_score = 1.0 / (RRF_K + sem_rank as f64);
                             merged.insert(
                                 (entity_type, entity_id),
                                 Candidate {
                                     content,
+                                    created_at_ms,
+                                    source,
                                     rrf_score: rank_score,
                                     from_fts: false,
                                     from_semantic: true,
@@ -851,15 +894,6 @@ pub fn query_hybrid_search_hits(
 
     let mut ranked_hits: Vec<(f64, SearchHit)> = Vec::new();
     for ((entity_type, entity_id), cand) in merged {
-        let (created_at_ms, source) =
-            lookup_entity_meta(conn, workspace_id, &entity_type, entity_id)?;
-        if let Some(min_ts) = cutoff {
-            if let Some(ts) = created_at_ms {
-                if ts < min_ts {
-                    continue;
-                }
-            }
-        }
         // Always redact full stored content BEFORE building a truncated preview.
         let redacted = egress_redact(&cand.content);
         let preview_lines = redacted
@@ -883,9 +917,9 @@ pub fn query_hybrid_search_hits(
             SearchHit {
                 entity_type,
                 entity_id,
-                created_at_ms,
-                created_at_utc: created_at_ms.map(format_utc_ms),
-                source: source.map(|s| egress_redact(&s)),
+                created_at_ms: cand.created_at_ms,
+                created_at_utc: cand.created_at_ms.map(format_utc_ms),
+                source: cand.source.map(|s| egress_redact(&s)),
                 preview,
                 score_source,
             },
@@ -1390,5 +1424,101 @@ mod tests {
         assert!(stats.sources.iter().any(|s| s.source == "bash" && s.commands == 1));
         assert_eq!(stats.top_files[0].rel_path, "src/main.rs");
         assert_eq!(stats.top_files[0].reverted, 1);
+    }
+
+    #[test]
+    fn search_returns_newest_matches_above_fetch_limit_and_pushes_filters_to_sql() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("many.db");
+        let mut conn = open_db(&db_path).unwrap();
+        init_db(&mut conn).unwrap();
+
+        let base_ts = 1_750_000_000_000i64;
+        let ws_id = register_workspace(&mut conn, "/tmp/many-repo", Some("main"), base_ts).unwrap();
+
+        // Insert 600 commands matching "kwtest" (exceeding fetch_limit=500):
+        // first 550 are old (10h ago), last 50 are recent (within 10m).
+        let tx = conn.transaction().unwrap();
+        for i in 1..=600i64 {
+            let ts = if i <= 550 {
+                base_ts - 10 * 3_600_000 + i * 1_000
+            } else {
+                base_ts - 300_000 + i * 1_000
+            };
+            let cmd = format!("cargo test kwtest #{i}");
+            tx.execute(
+                "INSERT INTO command_runs
+                 (workspace_id, session_id, seq, source, agent_session_id, shell_session_id,
+                  command_redacted, command_fingerprint, cwd, exit_code, started_at, ended_at,
+                  duration_ms, output_excerpt, extracted_errors, status, created_at)
+                 VALUES (?1, NULL, ?2, 'bash', NULL, NULL, ?3, 'fp', '/tmp/many-repo', 0, ?4, ?4, 10, NULL, NULL, 'ok', ?4)",
+                rusqlite::params![ws_id, i, cmd, ts],
+            )
+            .unwrap();
+            let id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO memory_fts (workspace_id, entity_type, entity_id, content)
+                 VALUES (?1, 'cmd', ?2, ?3)",
+                rusqlite::params![ws_id, id, cmd],
+            )
+            .unwrap();
+        }
+        // Also add a dangling FTS row with missing parent metadata (created_at_ms == None)
+        // and a newer handoff matching "kwtest" to test kind + cutoff pushdown.
+        tx.execute(
+            "INSERT INTO memory_fts (workspace_id, entity_type, entity_id, content)
+             VALUES (?1, 'cmd', 999999, 'cargo test kwtest orphan')",
+            rusqlite::params![ws_id],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
+        save_handoff(
+            &mut conn,
+            ws_id,
+            Some("main"),
+            "agent",
+            "kwtest latest handoff",
+            "done",
+            "none",
+            base_ts + 5_000_000,
+        )
+        .unwrap();
+
+        // 1. All kinds, no time cutoff: newest hit must be the handoff, then #600..#597.
+        let res_all = query_search_hits(
+            &conn,
+            ws_id,
+            &SearchQuery {
+                keyword: "kwtest",
+                limit: 5,
+                since_hours: None,
+                now_ms: base_ts + 5_000_000,
+                kind: SearchKindFilter::All,
+            },
+        )
+        .unwrap();
+        assert_eq!(res_all.count, 5);
+        assert_eq!(res_all.hits[0].entity_type, "handoff");
+        assert!(res_all.hits[1].preview.contains("#600"));
+        assert!(res_all.hits[4].preview.contains("#597"));
+
+        // 2. Kind=Cmd + since_hours=1: returns #600..#596, excluding handoff, old <=550, and orphan None row.
+        let res_cmd = query_search_hits(
+            &conn,
+            ws_id,
+            &SearchQuery {
+                keyword: "kwtest",
+                limit: 5,
+                since_hours: Some(1),
+                now_ms: base_ts + 1_000_000,
+                kind: SearchKindFilter::Cmd,
+            },
+        )
+        .unwrap();
+        assert_eq!(res_cmd.count, 5);
+        assert!(res_cmd.hits.iter().all(|h| h.entity_type == "cmd" && h.created_at_ms.is_some()));
+        assert!(res_cmd.hits[0].preview.contains("#600"));
+        assert!(res_cmd.hits[4].preview.contains("#596"));
     }
 }

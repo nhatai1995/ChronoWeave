@@ -41,6 +41,16 @@ fn release_workflow_pins_all_actions_to_full_shas_and_least_privilege() {
         "release.yml must declare top-level contents: read"
     );
     assert!(wf.contains("SHA256SUMS.txt"), "release.yml must generate SHA256SUMS.txt");
+    assert!(wf.contains("ubuntu-22.04"), "release.yml must build on ubuntu-22.04 for glibc compat");
+    assert!(wf.contains("+crt-static"), "release.yml must link msvc CRT statically");
+    assert!(wf.contains("verify:"), "release.yml must run clippy + test verify job");
+    assert!(wf.contains("needs: verify"), "release build must depend on verify");
+    assert!(wf.contains("GLIBC_2.35"), "release.yml must verify Linux glibc <= 2.35");
+    assert!(!wf.contains("rust-cache"), "release builds must not depend on mutable CI cache");
+    assert!(
+        wf.contains("INPUT_TAG: ${{ inputs.tag }}"),
+        "release.yml must pass inputs.tag via env instead of direct shell interpolation"
+    );
     assert!(wf.contains("x86_64-pc-windows-msvc"));
     assert!(wf.contains("x86_64-unknown-linux-gnu"));
     assert!(wf.contains("aarch64-apple-darwin"));
@@ -64,7 +74,7 @@ fn release_workflow_pins_all_actions_to_full_shas_and_least_privilege() {
             );
         }
     }
-    assert!(uses_count >= 5, "expected at least 5 pinned actions in release.yml");
+    assert!(uses_count >= 6, "expected at least 6 pinned actions in release.yml");
 }
 
 #[cfg(windows)]
@@ -184,6 +194,79 @@ fn windows_install_ps1_verifies_sha256_installs_and_rejects_tampered_checksum() 
     assert!(
         !bad_dir.path().join("cw.exe").exists(),
         "tampered archive must not install cw.exe"
+    );
+
+    // 3. Upgrade while chronoweave-mcp.exe is actively locked by a running process (e.g., Claude Code).
+    let lock_dir = TempDir::new().unwrap();
+    let locked_mcp = lock_dir.path().join("chronoweave-mcp.exe");
+    fs::copy(cw_bin(), &locked_mcp).unwrap();
+    fs::copy(cw_bin(), lock_dir.path().join("cw.exe")).unwrap();
+    fs::write(lock_dir.path().join("chronoweave-daemon.exe"), b"old-daemon").unwrap();
+
+    // `cw.exe hook claude-code PreToolUse` blocks reading stdin until EOF/kill, holding a real Windows image lock.
+    let mut lock_child = Command::new(&locked_mcp)
+        .args(["hook", "claude-code", "PreToolUse"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn locked mcp dummy");
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(
+        lock_child.try_wait().unwrap().is_none(),
+        "locked dummy process must stay alive during upgrade test"
+    );
+
+    // Re-pack valid zip + checksum for the locked upgrade check.
+    fs::write(
+        dist.path().join("SHA256SUMS.txt"),
+        format!("{hash}  {archive_name}\n"),
+    )
+    .unwrap();
+    let upg_out = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &script.to_string_lossy(),
+            "-Version",
+            &version,
+            "-FromDir",
+            &dist.path().to_string_lossy(),
+            "-InstallDir",
+            &lock_dir.path().to_string_lossy(),
+            "-NoPathUpdate",
+        ])
+        .output()
+        .expect("run upgrade install.ps1 with locked mcp");
+
+    assert!(
+        lock_child.try_wait().unwrap().is_none(),
+        "locked dummy process must remain alive through install.ps1"
+    );
+    let _ = lock_child.kill();
+    let _ = lock_child.wait();
+
+    assert!(
+        upg_out.status.success(),
+        "install.ps1 must handle locked chronoweave-mcp.exe cleanly:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&upg_out.stdout),
+        String::from_utf8_lossy(&upg_out.stderr)
+    );
+    assert_eq!(
+        fs::read(&locked_mcp).unwrap(),
+        b"stub-mcp",
+        "chronoweave-mcp.exe must be replaced with the new release binary"
+    );
+    assert_eq!(
+        fs::read(lock_dir.path().join("chronoweave-daemon.exe")).unwrap(),
+        b"stub-daemon",
+        "chronoweave-daemon.exe must also be upgraded"
+    );
+    assert!(
+        lock_dir.path().join("chronoweave-mcp.exe.old").exists(),
+        "locked old binary must be renamed to .old"
     );
 }
 

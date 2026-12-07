@@ -7,8 +7,9 @@ use crate::cas::CasStore;
 use crate::checkpoint::inspect_checkpoint_protected_hashes_cached;
 use crate::config::CwConfig;
 use crate::db::{
-    checkpoint_truncate_with_retry, cleanup_orphaned_links, collect_unreferenced_hashes,
-    delete_fts_entities, purge_cas_inside_tx, with_immediate_tx, ForgetError,
+    checkpoint_truncate_with_retry, cleanup_orphaned_embeddings, cleanup_orphaned_links,
+    collect_unreferenced_hashes, delete_fts_entities, purge_cas_inside_tx, with_immediate_tx,
+    ForgetError,
 };
 
 const MS_PER_DAY: i64 = 86_400_000;
@@ -51,7 +52,7 @@ pub fn run_gc_with_grace(
     let mut manifest_cache: HashMap<String, Option<Vec<String>>> = HashMap::new();
 
     let cutoff_ms = now_ms.saturating_sub(i64::from(cfg.retention_days).saturating_mul(MS_PER_DAY));
-    let expired_checkpoints =
+    let (expired_checkpoints, purged_embeddings) =
         run_retention_sweep(conn, cas, cutoff_ms, &mut manifest_cache, &mut report)?;
 
     if report.corrupt_checkpoints == 0 {
@@ -77,7 +78,8 @@ pub fn run_gc_with_grace(
     let modified_db = report.expired_revisions > 0
         || report.expired_commands > 0
         || report.quota_evicted_revisions > 0
-        || expired_checkpoints > 0;
+        || expired_checkpoints > 0
+        || purged_embeddings > 0;
     if modified_db {
         conn.execute_batch("INSERT INTO memory_fts(memory_fts) VALUES('optimize');")?;
         report.wal_checkpoint_completed = checkpoint_truncate_with_retry(conn)?;
@@ -95,8 +97,8 @@ fn run_retention_sweep(
     cutoff_ms: i64,
     manifest_cache: &mut HashMap<String, Option<Vec<String>>>,
     report: &mut GcReport,
-) -> Result<usize, ForgetError> {
-    let (exp_revs, exp_cmds, exp_cps, deleted_blobs, freed, corrupt_cps) =
+) -> Result<(usize, usize), ForgetError> {
+    let (exp_revs, exp_cmds, exp_cps, purged_embs, deleted_blobs, freed, corrupt_cps) =
         with_immediate_tx(conn, |tx| {
         let rev_rows = query_revs_by_sql(
             tx,
@@ -194,6 +196,7 @@ fn run_retention_sweep(
         for ws_id in affected_ws {
             cleanup_orphaned_links(tx, ws_id)?;
         }
+        let purged_embs = cleanup_orphaned_embeddings(tx)?;
 
         let cp_state = inspect_checkpoint_protected_hashes_cached(tx, cas, manifest_cache)?;
         if !cp_state.corrupt_ids.is_empty() {
@@ -203,6 +206,7 @@ fn run_retention_sweep(
                 rev_rows.len(),
                 cmd_rows.len(),
                 exp_cps,
+                purged_embs,
                 0,
                 0,
                 cp_state.corrupt_ids.len(),
@@ -212,7 +216,15 @@ fn run_retention_sweep(
         let mut orphans = collect_unreferenced_hashes(tx, candidates)?;
         orphans.retain(|h| !cp_state.hashes.contains(h));
         let (deleted, freed) = purge_orphans_with_size(cas, &orphans)?;
-        Ok::<_, ForgetError>((rev_rows.len(), cmd_rows.len(), exp_cps, deleted, freed, 0))
+        Ok::<_, ForgetError>((
+            rev_rows.len(),
+            cmd_rows.len(),
+            exp_cps,
+            purged_embs,
+            deleted,
+            freed,
+            0,
+        ))
     })?;
 
     report.expired_revisions += exp_revs;
@@ -220,7 +232,7 @@ fn run_retention_sweep(
     report.deleted_blobs += deleted_blobs;
     report.bytes_freed = report.bytes_freed.saturating_add(freed);
     report.corrupt_checkpoints = report.corrupt_checkpoints.max(corrupt_cps);
-    Ok(exp_cps)
+    Ok((exp_cps, purged_embs))
 }
 
 fn run_workspace_quota_sweep(

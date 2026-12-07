@@ -1,20 +1,21 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection};
 use serde::Serialize;
 
 use crate::compiler::egress_redact;
 use crate::config::{validate_loopback_ollama_url, SemanticConfig};
-use crate::db::with_immediate_tx;
+use crate::db::{is_no_such_table_err, with_immediate_tx};
 
 const MAX_EMBED_TEXT_CHARS: usize = 4000;
 const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_EMBED_DIM: usize = 8192;
 const MAX_SCAN_EMBEDDINGS: i64 = 10_000;
 const MIN_COSINE_SIMILARITY: f32 = 0.20;
+const INDEX_SCAN_BATCH_SIZE: i64 = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct IndexReport {
@@ -24,6 +25,7 @@ pub struct IndexReport {
     pub indexed: usize,
     pub skipped_up_to_date: usize,
     pub failed: usize,
+    pub remaining: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_error: Option<String>,
 }
@@ -48,6 +50,7 @@ pub fn ollama_embed(cfg: &SemanticConfig, raw_text: &str) -> Result<Vec<f32>, St
     cfg.validate().map_err(|e| e.to_string())?;
     let (addr, host_header) = resolve_loopback_addr(&cfg.ollama_url)?;
     let timeout = Duration::from_millis(cfg.timeout_ms);
+    let deadline = Instant::now() + timeout;
 
     // Always redact BEFORE truncating or transmitting even over loopback.
     let redacted = egress_redact(raw_text);
@@ -62,8 +65,14 @@ pub fn ollama_embed(cfg: &SemanticConfig, raw_text: &str) -> Result<Vec<f32>, St
     })
     .to_string();
 
-    let (status, resp_body) =
-        http_post_loopback(addr, &host_header, "/api/embed", &modern_body, timeout)?;
+    let (status, resp_body) = http_post_loopback(
+        addr,
+        &host_header,
+        "/api/embed",
+        &modern_body,
+        cfg.timeout_ms,
+        deadline,
+    )?;
 
     if status == 404 {
         let legacy_body = serde_json::json!({
@@ -71,8 +80,14 @@ pub fn ollama_embed(cfg: &SemanticConfig, raw_text: &str) -> Result<Vec<f32>, St
             "prompt": input,
         })
         .to_string();
-        let (legacy_status, legacy_resp) =
-            http_post_loopback(addr, &host_header, "/api/embeddings", &legacy_body, timeout)?;
+        let (legacy_status, legacy_resp) = http_post_loopback(
+            addr,
+            &host_header,
+            "/api/embeddings",
+            &legacy_body,
+            cfg.timeout_ms,
+            deadline,
+        )?;
         if !(200..300).contains(&legacy_status) {
             return Err(format!(
                 "ollama /api/embeddings returned HTTP {legacy_status}: {}",
@@ -93,8 +108,15 @@ pub fn ollama_embed(cfg: &SemanticConfig, raw_text: &str) -> Result<Vec<f32>, St
 }
 
 fn truncate_err(body: &[u8]) -> String {
-    let s = String::from_utf8_lossy(body);
-    let trimmed = s.trim();
+    let sanitized: String = String::from_utf8_lossy(body)
+        .chars()
+        .filter_map(|c| match c {
+            '\r' | '\n' | '\t' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect();
+    let trimmed = sanitized.trim();
     if trimmed.chars().count() <= 160 {
         trimmed.to_string()
     } else {
@@ -103,33 +125,58 @@ fn truncate_err(body: &[u8]) -> String {
     }
 }
 
+fn remaining_budget(deadline: Instant, total_timeout_ms: u64) -> Result<Duration, String> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(format!(
+            "Ollama request timed out after {total_timeout_ms}ms"
+        ));
+    }
+    Ok(deadline
+        .saturating_duration_since(now)
+        .max(Duration::from_millis(1)))
+}
+
 fn http_post_loopback(
     addr: SocketAddr,
     host_header: &str,
     path: &str,
     json_body: &str,
-    timeout: Duration,
+    total_timeout_ms: u64,
+    deadline: Instant,
 ) -> Result<(u16, Vec<u8>), String> {
-    let mut stream = TcpStream::connect_timeout(&addr, timeout)
+    let connect_rem = remaining_budget(deadline, total_timeout_ms)?;
+    let mut stream = TcpStream::connect_timeout(&addr, connect_rem)
         .map_err(|e| format!("failed connecting to Ollama at {addr}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+
+    let write_rem = remaining_budget(deadline, total_timeout_ms)?;
+    let _ = stream.set_write_timeout(Some(write_rem));
 
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         json_body.len(),
         json_body
     );
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|e| format!("failed writing Ollama request: {e}"))?;
-    stream
-        .flush()
-        .map_err(|e| format!("failed flushing Ollama request: {e}"))?;
+    stream.write_all(req.as_bytes()).map_err(|e| {
+        if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) {
+            format!("Ollama request timed out after {total_timeout_ms}ms")
+        } else {
+            format!("failed writing Ollama request: {e}")
+        }
+    })?;
+    stream.flush().map_err(|e| {
+        if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) {
+            format!("Ollama request timed out after {total_timeout_ms}ms")
+        } else {
+            format!("failed flushing Ollama request: {e}")
+        }
+    })?;
 
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
+        let read_rem = remaining_budget(deadline, total_timeout_ms)?;
+        let _ = stream.set_read_timeout(Some(read_rem));
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -141,6 +188,11 @@ fn http_post_loopback(
                 raw.extend_from_slice(&buf[..n]);
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+                return Err(format!(
+                    "Ollama request timed out after {total_timeout_ms}ms"
+                ));
+            }
             Err(e) => return Err(format!("failed reading Ollama response: {e}")),
         }
     }
@@ -309,8 +361,36 @@ pub fn count_workspace_embeddings(conn: &Connection, workspace_id: i64, model: &
     .unwrap_or(0)
 }
 
+fn count_remaining_unindexed(
+    conn: &Connection,
+    workspace_id: i64,
+    model: &str,
+) -> Result<usize, String> {
+    let res = conn.query_row(
+        "SELECT COUNT(*)
+         FROM memory_fts
+         WHERE workspace_id = ?1
+           AND trim(content) != ''
+           AND NOT EXISTS (
+             SELECT 1 FROM memory_embeddings e
+             WHERE e.workspace_id = memory_fts.workspace_id
+               AND e.entity_type = memory_fts.entity_type
+               AND e.entity_id = memory_fts.entity_id
+               AND e.model = ?2
+           )",
+        params![workspace_id, model],
+        |r| r.get::<_, i64>(0),
+    );
+    match res {
+        Ok(n) => Ok(n.max(0) as usize),
+        Err(e) if is_no_such_table_err(&e) => Ok(0),
+        Err(e) => Err(format!("count remaining unindexed entries failed: {e}")),
+    }
+}
+
 /// Incrementally indexes `memory_fts` entries for `workspace_id` into `memory_embeddings`
-/// using the local loopback Ollama endpoint in `cfg`.
+/// using the local loopback Ollama endpoint in `cfg`. Paginates via `rowid` cursor so repeated
+/// calls cleanly backfill older entries beyond `limit`.
 pub fn index_workspace_embeddings(
     conn: &mut Connection,
     workspace_id: i64,
@@ -320,7 +400,7 @@ pub fn index_workspace_embeddings(
     now_ms: i64,
 ) -> Result<IndexReport, String> {
     cfg.validate().map_err(|e| e.to_string())?;
-    let safe_limit = limit.clamp(1, 2000) as i64;
+    let safe_limit = limit.clamp(1, 2000);
 
     // Load existing content_hashes for incremental skipping.
     let mut existing: HashMap<(String, i64), String> = HashMap::new();
@@ -347,60 +427,102 @@ pub fn index_workspace_embeddings(
         }
     }
 
-    // Read candidate entries from `memory_fts` newest-first by rowid.
-    let mut candidates: Vec<(String, i64, String)> = Vec::new();
-    {
-        let mut stmt = conn
-            .prepare(
-                "SELECT entity_type, entity_id, content
-                 FROM memory_fts
-                 WHERE workspace_id = ?1
-                 ORDER BY rowid DESC
-                 LIMIT ?2",
-            )
-            .map_err(|e| format!("prepare memory_fts scan failed: {e}"))?;
-        let rows = stmt
-            .query_map(params![workspace_id, safe_limit], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(|e| format!("query memory_fts scan failed: {e}"))?;
-        for row in rows {
-            candidates.push(row.map_err(|e| e.to_string())?);
-        }
-    }
-
     let mut report = IndexReport {
         model: cfg.model.clone(),
         ollama_url: cfg.ollama_url.clone(),
-        scanned: candidates.len(),
+        scanned: 0,
         indexed: 0,
         skipped_up_to_date: 0,
         failed: 0,
+        remaining: 0,
         first_error: None,
     };
 
-    let mut to_upsert: Vec<(String, i64, String, i64, Vec<u8>)> = Vec::new();
+    // Paginate newest-first across `memory_fts` by `rowid DESC`, collecting up to `safe_limit`
+    // items that actually need embedding (rather than counting already-indexed rows toward `limit`).
+    let mut work_queue: Vec<(String, i64, String, String)> = Vec::new();
+    let mut last_rowid: Option<i64> = None;
+    loop {
+        let mut batch: Vec<(i64, String, i64, String)> = Vec::new();
+        {
+            let mut stmt = if last_rowid.is_some() {
+                conn.prepare(
+                    "SELECT rowid, entity_type, entity_id, content
+                     FROM memory_fts
+                     WHERE workspace_id = ?1 AND rowid < ?2
+                     ORDER BY rowid DESC
+                     LIMIT ?3",
+                )
+            } else {
+                conn.prepare(
+                    "SELECT rowid, entity_type, entity_id, content
+                     FROM memory_fts
+                     WHERE workspace_id = ?1
+                     ORDER BY rowid DESC
+                     LIMIT ?2",
+                )
+            }
+            .map_err(|e| format!("prepare memory_fts scan failed: {e}"))?;
 
-    for (entity_type, entity_id, raw_content) in candidates {
-        let redacted = egress_redact(&raw_content);
-        if redacted.trim().is_empty() {
-            report.skipped_up_to_date += 1;
-            continue;
-        }
-        let content_hash = blake3::hash(redacted.as_bytes()).to_hex().to_string();
-        if !force {
-            if let Some(prev_hash) = existing.get(&(entity_type.clone(), entity_id)) {
-                if prev_hash == &content_hash {
-                    report.skipped_up_to_date += 1;
-                    continue;
-                }
+            let map_row = |r: &rusqlite::Row<'_>| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            };
+            let rows = if let Some(cursor) = last_rowid {
+                stmt.query_map(
+                    params![workspace_id, cursor, INDEX_SCAN_BATCH_SIZE],
+                    map_row,
+                )
+            } else {
+                stmt.query_map(params![workspace_id, INDEX_SCAN_BATCH_SIZE], map_row)
+            }
+            .map_err(|e| format!("query memory_fts scan failed: {e}"))?;
+
+            for row in rows {
+                batch.push(row.map_err(|e| e.to_string())?);
             }
         }
 
+        if batch.is_empty() {
+            break;
+        }
+        let batch_len = batch.len();
+        for (rowid, entity_type, entity_id, raw_content) in batch {
+            last_rowid = Some(rowid);
+            report.scanned += 1;
+
+            let redacted = egress_redact(&raw_content);
+            if redacted.trim().is_empty() {
+                report.skipped_up_to_date += 1;
+                continue;
+            }
+            let content_hash = blake3::hash(redacted.as_bytes()).to_hex().to_string();
+            if !force {
+                if let Some(prev_hash) = existing.get(&(entity_type.clone(), entity_id)) {
+                    if prev_hash == &content_hash {
+                        report.skipped_up_to_date += 1;
+                        continue;
+                    }
+                }
+            }
+
+            work_queue.push((entity_type, entity_id, content_hash, redacted));
+            if work_queue.len() >= safe_limit {
+                break;
+            }
+        }
+
+        if work_queue.len() >= safe_limit || (batch_len as i64) < INDEX_SCAN_BATCH_SIZE {
+            break;
+        }
+    }
+
+    let mut to_upsert: Vec<(String, i64, String, i64, Vec<u8>)> = Vec::new();
+    for (entity_type, entity_id, content_hash, redacted) in work_queue {
         match ollama_embed(cfg, &redacted) {
             Ok(vec) => {
                 let dim = vec.len() as i64;
@@ -413,7 +535,7 @@ pub fn index_workspace_embeddings(
                     report.first_error = Some(e);
                 }
                 // Fail-fast if Ollama server is unreachable on first attempt to avoid waiting N * timeout.
-                if report.indexed == 0 && report.failed >= 2 {
+                if to_upsert.is_empty() && report.failed >= 2 {
                     break;
                 }
             }
@@ -422,21 +544,29 @@ pub fn index_workspace_embeddings(
 
     if !to_upsert.is_empty() {
         let model = cfg.model.clone();
-        with_immediate_tx(conn, |tx| {
+        let persisted = with_immediate_tx(conn, |tx| {
+            // Only insert if the entity still exists in memory_fts (prevents orphan resurrection
+            // if `cw forget` or GC removed it while embedding was in flight).
             let mut stmt = tx.prepare(
                 "INSERT OR REPLACE INTO memory_embeddings
                  (workspace_id, entity_type, entity_id, model, content_hash, dim, vector, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+                 WHERE EXISTS (
+                   SELECT 1 FROM memory_fts
+                   WHERE workspace_id = ?1 AND entity_type = ?2 AND entity_id = ?3
+                 )",
             )?;
+            let mut count = 0usize;
             for (et, eid, ch, dim, blob) in &to_upsert {
-                stmt.execute(params![workspace_id, et, eid, &model, ch, dim, blob, now_ms])?;
+                count += stmt.execute(params![workspace_id, et, eid, &model, ch, dim, blob, now_ms])?;
             }
-            Ok::<(), rusqlite::Error>(())
+            Ok::<usize, rusqlite::Error>(count)
         })
         .map_err(|e| format!("persist embeddings failed: {e}"))?;
-        report.indexed = to_upsert.len();
+        report.indexed = persisted;
     }
 
+    report.remaining = count_remaining_unindexed(conn, workspace_id, &cfg.model)?;
     Ok(report)
 }
 
@@ -448,21 +578,42 @@ pub fn search_semantic_embeddings(
     query_unit: &[f32],
     limit: usize,
 ) -> rusqlite::Result<Vec<(String, i64, f32)>> {
+    search_semantic_embeddings_filtered(conn, workspace_id, model, query_unit, None, limit)
+}
+
+/// Searches stored unit-normalized embeddings filtered optionally by `entity_type`.
+pub fn search_semantic_embeddings_filtered(
+    conn: &Connection,
+    workspace_id: i64,
+    model: &str,
+    query_unit: &[f32],
+    entity_type_filter: Option<&str>,
+    limit: usize,
+) -> rusqlite::Result<Vec<(String, i64, f32)>> {
     let safe_limit = limit.clamp(1, 200);
     let expected_dim = query_unit.len() as i64;
     let mut stmt = match conn.prepare(
         "SELECT entity_type, entity_id, vector
          FROM memory_embeddings
-         WHERE workspace_id = ?1 AND model = ?2 AND dim = ?3
+         WHERE workspace_id = ?1
+           AND model = ?2
+           AND dim = ?3
+           AND (?4 IS NULL OR entity_type = ?4)
          ORDER BY created_at DESC
-         LIMIT ?4",
+         LIMIT ?5",
     ) {
         Ok(s) => s,
         Err(_) => return Ok(Vec::new()),
     };
 
     let rows = stmt.query_map(
-        params![workspace_id, model, expected_dim, MAX_SCAN_EMBEDDINGS],
+        params![
+            workspace_id,
+            model,
+            expected_dim,
+            entity_type_filter,
+            MAX_SCAN_EMBEDDINGS
+        ],
         |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -497,13 +648,17 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread;
+    use std::time::{Duration, Instant};
 
     use tempfile::TempDir;
 
-    use crate::config::{validate_loopback_ollama_url, SemanticConfig};
+    use crate::cas::CasStore;
+    use crate::config::{validate_loopback_ollama_url, CwConfig, SemanticConfig};
     use crate::db::{
-        forget_since, init_db, open_db, register_workspace,
+        forget_by_path, forget_memory_entity, forget_since, init_db, open_db,
+        record_file_revision, register_workspace, NewFileRevision,
     };
+    use crate::gc::run_gc_with_grace;
     use crate::graph::{record_command_run, save_handoff, NewCommandRun};
     use crate::query::{query_hybrid_search_hits, HybridMode, SearchKindFilter, SearchQuery};
 
@@ -860,5 +1015,233 @@ mod tests {
         // Forget must purge embeddings too (no ghost vectors).
         forget_since(&mut conn, None, ws_id, base_ts).unwrap();
         assert_eq!(count_workspace_embeddings(&conn, ws_id, &cfg.model), 0);
+    }
+
+    #[test]
+    fn incremental_backfill_paginates_beyond_limit_and_reports_remaining() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("backfill.db");
+        let mut conn = open_db(&db_path).unwrap();
+        init_db(&mut conn).unwrap();
+
+        let base_ts = 1_750_000_000_000i64;
+        let ws_id = register_workspace(&mut conn, "/tmp/backfill", Some("main"), base_ts).unwrap();
+
+        let tx = conn.transaction().unwrap();
+        for i in 1..=600i64 {
+            let txt = format!("handoff backfill entry number {i} deadlock");
+            tx.execute(
+                "INSERT INTO memory_fts (workspace_id, entity_type, entity_id, content)
+                 VALUES (?1, 'cmd', ?2, ?3)",
+                rusqlite::params![ws_id, i, txt],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+
+        let (url, _seen, handle) = spawn_mock_ollama(150, false, false);
+        let cfg = SemanticConfig {
+            enabled: true,
+            ollama_url: url,
+            model: "nomic-embed-text".to_string(),
+            timeout_ms: 2000,
+        };
+
+        let r1 = index_workspace_embeddings(&mut conn, ws_id, &cfg, 50, false, base_ts).unwrap();
+        assert_eq!(r1.indexed, 50);
+        assert_eq!(r1.remaining, 550);
+
+        let r2 = index_workspace_embeddings(&mut conn, ws_id, &cfg, 50, false, base_ts + 1).unwrap();
+        assert_eq!(r2.indexed, 50);
+        assert_eq!(r2.remaining, 500);
+
+        let r3 = index_workspace_embeddings(&mut conn, ws_id, &cfg, 50, false, base_ts + 2).unwrap();
+        assert_eq!(r3.indexed, 50);
+        assert_eq!(r3.remaining, 450);
+
+        assert_eq!(count_workspace_embeddings(&conn, ws_id, &cfg.model), 150);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn http_deadline_aborts_trickle_server_and_strips_control_chars() {
+        // 1. Trickling server sending 1 byte every 100ms must trip overall deadline (~500ms).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let trickle_handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n");
+                for _ in 0..20 {
+                    if stream.write_all(b"x").is_err() {
+                        break;
+                    }
+                    let _ = stream.flush();
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+        });
+
+        let cfg = SemanticConfig {
+            enabled: true,
+            ollama_url: format!("http://127.0.0.1:{port}"),
+            model: "nomic-embed-text".to_string(),
+            timeout_ms: 450,
+        };
+        let t0 = Instant::now();
+        let err = ollama_embed(&cfg, "hello world").expect_err("trickle server must timeout");
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1800),
+            "expected overall deadline < 1.8s, took {elapsed:?}: {err}"
+        );
+        trickle_handle.join().unwrap();
+
+        // 2. HTTP 500 error body containing ANSI escape codes must strip control chars.
+        let esc_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let esc_port = esc_listener.local_addr().unwrap().port();
+        let esc_handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = esc_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = b"model \x1b[31mmissing\x1b[0m\r\ndetail\x07";
+                let resp = format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+
+        let esc_cfg = SemanticConfig {
+            enabled: true,
+            ollama_url: format!("http://127.0.0.1:{esc_port}"),
+            model: "nomic-embed-text".to_string(),
+            timeout_ms: 1500,
+        };
+        let esc_err = ollama_embed(&esc_cfg, "hello world").expect_err("500 must error");
+        assert!(
+            !esc_err.chars().any(|c| c.is_control()),
+            "control characters leaked into error: {esc_err:?}"
+        );
+        assert!(esc_err.contains("model [31mmissing[0m"));
+        assert!(esc_err.contains("detail"));
+        esc_handle.join().unwrap();
+    }
+
+    #[test]
+    fn v1_to_v2_migration_forget_by_path_and_gc_orphan_sweep_work() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("migrate.db");
+        let cas = CasStore::new(dir.path().join("objects"), 2 * 1024 * 1024);
+
+        // Seed a genuine schema v1 database (without memory_embeddings table).
+        {
+            let conn = open_db(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE workspaces (id INTEGER PRIMARY KEY, root_path TEXT NOT NULL UNIQUE, current_branch TEXT, paused INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+                 CREATE TABLE work_sessions (id INTEGER PRIMARY KEY, workspace_id INTEGER NOT NULL, client TEXT, agent_session_id TEXT, branch TEXT, started_at INTEGER NOT NULL, last_active_at INTEGER NOT NULL, auto_summary TEXT);
+                 CREATE TABLE file_revisions (id INTEGER PRIMARY KEY, workspace_id INTEGER NOT NULL, session_id INTEGER, seq INTEGER NOT NULL, source TEXT NOT NULL, agent_session_id TEXT, rel_path TEXT NOT NULL, prev_blob_hash TEXT, new_blob_hash TEXT, lines_added INTEGER NOT NULL DEFAULT 0, lines_removed INTEGER NOT NULL DEFAULT 0, event_kind TEXT NOT NULL, reverted_by_rev_id INTEGER, created_at INTEGER NOT NULL);
+                 CREATE TABLE command_runs (id INTEGER PRIMARY KEY, workspace_id INTEGER NOT NULL, session_id INTEGER, seq INTEGER NOT NULL, source TEXT NOT NULL, agent_session_id TEXT, shell_session_id TEXT, command_redacted TEXT NOT NULL, command_fingerprint TEXT NOT NULL, cwd TEXT NOT NULL, exit_code INTEGER, started_at INTEGER NOT NULL, ended_at INTEGER, duration_ms INTEGER NOT NULL DEFAULT 0, output_excerpt TEXT, extracted_errors TEXT, status TEXT NOT NULL, created_at INTEGER NOT NULL);
+                 CREATE TABLE causal_links (id INTEGER PRIMARY KEY, workspace_id INTEGER NOT NULL, source_type TEXT NOT NULL, source_id INTEGER NOT NULL, target_type TEXT NOT NULL, target_id INTEGER NOT NULL, relation TEXT NOT NULL, confidence REAL NOT NULL DEFAULT 1.0, created_at INTEGER NOT NULL);
+                 CREATE TABLE handoffs (id INTEGER PRIMARY KEY, workspace_id INTEGER NOT NULL, branch TEXT, authored_by TEXT NOT NULL, goal TEXT NOT NULL, status TEXT NOT NULL, next_steps TEXT NOT NULL, created_at INTEGER NOT NULL);
+                 CREATE TABLE checkpoints (id INTEGER PRIMARY KEY, workspace_id INTEGER NOT NULL, label TEXT NOT NULL, manifest_hash TEXT NOT NULL, created_at INTEGER NOT NULL);
+                 CREATE TABLE meta_seq (id INTEGER PRIMARY KEY CHECK (id = 1), next_seq INTEGER NOT NULL DEFAULT 1);
+                 INSERT INTO meta_seq VALUES (1, 1);
+                 CREATE VIRTUAL TABLE memory_fts USING fts5(workspace_id UNINDEXED, entity_type UNINDEXED, entity_id UNINDEXED, content, tokenize='trigram');
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+
+        let mut conn = open_db(&db_path).unwrap();
+        init_db(&mut conn).unwrap();
+        let ver: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 2);
+
+        let now_ms = 1_750_000_000_000i64;
+        let old_ts = now_ms - 60 * 86_400_000;
+        let ws_id = register_workspace(&mut conn, "/tmp/mig", Some("main"), now_ms).unwrap();
+
+        let blob = cas.put_bytes("src/secret.rs", b"// deadlock helper\n").unwrap();
+        record_file_revision(
+            &mut conn,
+            &NewFileRevision {
+                workspace_id: ws_id,
+                session_id: None,
+                source: "claude-code",
+                agent_session_id: None,
+                rel_path: "src/secret.rs",
+                prev_blob_hash: None,
+                new_blob_hash: blob.as_deref(),
+                lines_added: 1,
+                lines_removed: 0,
+                event_kind: "create",
+                created_at: now_ms,
+            },
+        )
+        .unwrap();
+        let old_cmd = record_command_run(
+            &mut conn,
+            &NewCommandRun {
+                workspace_id: ws_id,
+                session_id: None,
+                source: "bash",
+                agent_session_id: None,
+                shell_session_id: None,
+                command_raw: "cargo test deadlock old",
+                cwd: "/tmp/mig",
+                exit_code: Some(0),
+                started_at: old_ts,
+                ended_at: Some(old_ts + 50),
+                duration_ms: 50,
+                raw_output: "",
+            },
+        )
+        .unwrap();
+
+        let (url, _seen, handle) = spawn_mock_ollama(2, false, false);
+        let cfg = SemanticConfig {
+            enabled: true,
+            ollama_url: url,
+            model: "nomic-embed-text".to_string(),
+            timeout_ms: 2000,
+        };
+        let rep = index_workspace_embeddings(&mut conn, ws_id, &cfg, 10, false, now_ms).unwrap();
+        assert_eq!(rep.indexed, 2);
+
+        // Insert a stale orphan row directly into memory_embeddings (simulating concurrent forget/v0.4 daemon).
+        conn.execute(
+            "INSERT INTO memory_embeddings
+             (workspace_id, entity_type, entity_id, model, content_hash, dim, vector, created_at)
+             VALUES (?1, 'cmd', 888888, ?2, 'deadbeef', 3, X'0000803f0000000000000000', ?3)",
+            rusqlite::params![ws_id, &cfg.model, now_ms],
+        )
+        .unwrap();
+        assert_eq!(count_workspace_embeddings(&conn, ws_id, &cfg.model), 3);
+
+        // forget_by_path must remove the file_rev embedding (leaving old_cmd + orphan).
+        forget_by_path(&mut conn, Some(&cas), ws_id, "src/secret.rs").unwrap();
+        assert_eq!(count_workspace_embeddings(&conn, ws_id, &cfg.model), 2);
+
+        // run_gc must remove both the expired command_run embedding AND the orphan row.
+        let cw_cfg = CwConfig {
+            retention_days: 30,
+            ..Default::default()
+        };
+        let gc_rep = run_gc_with_grace(&mut conn, &cas, &cw_cfg, now_ms, 0).unwrap();
+        assert_eq!(gc_rep.expired_commands, 1);
+        assert_eq!(old_cmd.id, old_cmd.id);
+        assert_eq!(count_workspace_embeddings(&conn, ws_id, &cfg.model), 0);
+
+        // forget_memory_entity gracefully handles missing memory_embeddings table too.
+        conn.execute("DROP TABLE memory_embeddings", []).unwrap();
+        assert!(forget_memory_entity(&conn, ws_id, "cmd", 999999).is_ok());
+
+        handle.join().unwrap();
     }
 }

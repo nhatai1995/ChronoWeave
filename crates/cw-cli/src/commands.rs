@@ -325,14 +325,15 @@ pub fn cmd_index(
         println!("{text}");
     } else {
         println!(
-            "Indexed semantic embeddings for {} (model={}, url={}): scanned={}, indexed={}, skipped={}, failed={}",
+            "Indexed semantic embeddings for {} (model={}, url={}): scanned={}, indexed={}, skipped={}, failed={}, remaining={}",
             ctx.workspace_root.display(),
             report.model,
             report.ollama_url,
             report.scanned,
             report.indexed,
             report.skipped_up_to_date,
-            report.failed
+            report.failed,
+            report.remaining
         );
         if let Some(ref err) = report.first_error {
             eprintln!("first error: {err}");

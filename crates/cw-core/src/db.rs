@@ -518,8 +518,16 @@ fn find_revert_anchor(
     .optional()
 }
 
+pub(crate) fn is_no_such_table_err(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(_, Some(msg))
+            if msg.to_ascii_lowercase().contains("no such table")
+    )
+}
+
 /// Searches `memory_fts` up to `limit` rows using quoted FTS5 trigram matching for >= 3 chars,
-/// falling back to escaped `LIKE` for shorter keywords.
+/// falling back to escaped `LIKE` for shorter keywords. Orders newest-first by `rowid DESC`.
 pub fn search_memory(
     conn: &Connection,
     workspace_id: i64,
@@ -542,6 +550,7 @@ pub fn search_memory(
             "SELECT entity_type, entity_id, content
              FROM memory_fts
              WHERE workspace_id = ?1 AND content LIKE ?2 ESCAPE '\\'
+             ORDER BY rowid DESC
              LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![workspace_id, pattern, safe_limit], |row| {
@@ -555,6 +564,7 @@ pub fn search_memory(
         "SELECT entity_type, entity_id, content
          FROM memory_fts
          WHERE workspace_id = ?1 AND memory_fts MATCH ?2
+         ORDER BY rowid DESC
          LIMIT ?3",
     )?;
     let rows = stmt.query_map(params![workspace_id, quoted, safe_limit], |row| {
@@ -563,7 +573,89 @@ pub fn search_memory(
     rows.collect()
 }
 
-/// Removes an indexed entity from `memory_fts`, optimizes FTS5, and attempts `wal_checkpoint(TRUNCATE)`.
+/// Searches `memory_fts` with `entity_type` and `created_at >= since_ms` filters pushed down into SQL
+/// BEFORE `LIMIT`, ordered newest-first by entity timestamp (`created_at DESC, rowid DESC`).
+pub fn search_memory_filtered(
+    conn: &Connection,
+    workspace_id: i64,
+    keyword: &str,
+    entity_type: Option<&str>,
+    since_ms: Option<i64>,
+    limit: usize,
+) -> rusqlite::Result<Vec<(String, i64, String)>> {
+    let trimmed = keyword.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let safe_limit = limit.clamp(1, 500) as i64;
+
+    if trimmed.chars().count() < 3 {
+        let escaped_like = trimmed
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%{escaped_like}%");
+        let mut stmt = conn.prepare(
+            "SELECT memory_fts.entity_type, memory_fts.entity_id, memory_fts.content
+             FROM memory_fts
+             LEFT JOIN file_revisions r
+               ON memory_fts.entity_type = 'file_rev'
+              AND r.workspace_id = memory_fts.workspace_id
+              AND r.id = memory_fts.entity_id
+             LEFT JOIN command_runs c
+               ON memory_fts.entity_type = 'cmd'
+              AND c.workspace_id = memory_fts.workspace_id
+              AND c.id = memory_fts.entity_id
+             LEFT JOIN handoffs h
+               ON memory_fts.entity_type = 'handoff'
+              AND h.workspace_id = memory_fts.workspace_id
+              AND h.id = memory_fts.entity_id
+             WHERE memory_fts.workspace_id = ?1
+               AND memory_fts.content LIKE ?2 ESCAPE '\\'
+               AND (?3 IS NULL OR memory_fts.entity_type = ?3)
+               AND (?4 IS NULL OR COALESCE(r.created_at, c.created_at, h.created_at) >= ?4)
+             ORDER BY COALESCE(r.created_at, c.created_at, h.created_at) DESC, memory_fts.rowid DESC
+             LIMIT ?5",
+        )?;
+        let rows = stmt.query_map(
+            params![workspace_id, pattern, entity_type, since_ms, safe_limit],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        return rows.collect();
+    }
+
+    let quoted = format!("\"{}\"", trimmed.replace('"', "\"\""));
+    let mut stmt = conn.prepare(
+        "SELECT memory_fts.entity_type, memory_fts.entity_id, memory_fts.content
+         FROM memory_fts
+         LEFT JOIN file_revisions r
+           ON memory_fts.entity_type = 'file_rev'
+          AND r.workspace_id = memory_fts.workspace_id
+          AND r.id = memory_fts.entity_id
+         LEFT JOIN command_runs c
+           ON memory_fts.entity_type = 'cmd'
+          AND c.workspace_id = memory_fts.workspace_id
+          AND c.id = memory_fts.entity_id
+         LEFT JOIN handoffs h
+           ON memory_fts.entity_type = 'handoff'
+          AND h.workspace_id = memory_fts.workspace_id
+          AND h.id = memory_fts.entity_id
+         WHERE memory_fts.workspace_id = ?1
+           AND memory_fts MATCH ?2
+           AND (?3 IS NULL OR memory_fts.entity_type = ?3)
+           AND (?4 IS NULL OR COALESCE(r.created_at, c.created_at, h.created_at) >= ?4)
+         ORDER BY COALESCE(r.created_at, c.created_at, h.created_at) DESC, memory_fts.rowid DESC
+         LIMIT ?5",
+    )?;
+    let rows = stmt.query_map(
+        params![workspace_id, quoted, entity_type, since_ms, safe_limit],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    rows.collect()
+}
+
+/// Removes an indexed entity from `memory_fts` and `memory_embeddings` atomically, optimizes FTS5,
+/// and attempts `wal_checkpoint(TRUNCATE)`.
 /// Returns `true` if WAL truncation completed without active reader contention (`busy == 0`).
 pub fn forget_memory_entity(
     conn: &Connection,
@@ -571,16 +663,33 @@ pub fn forget_memory_entity(
     entity_type: &str,
     entity_id: i64,
 ) -> rusqlite::Result<bool> {
-    conn.execute(
-        "DELETE FROM memory_fts
-         WHERE workspace_id = ?1 AND entity_type = ?2 AND entity_id = ?3",
-        params![workspace_id, entity_type, entity_id],
-    )?;
-    let _ = conn.execute(
-        "DELETE FROM memory_embeddings
-         WHERE workspace_id = ?1 AND entity_type = ?2 AND entity_id = ?3",
-        params![workspace_id, entity_type, entity_id],
-    );
+    conn.execute_batch("SAVEPOINT cw_forget_entity;")?;
+    let res = (|| -> rusqlite::Result<()> {
+        conn.execute(
+            "DELETE FROM memory_fts
+             WHERE workspace_id = ?1 AND entity_type = ?2 AND entity_id = ?3",
+            params![workspace_id, entity_type, entity_id],
+        )?;
+        match conn.execute(
+            "DELETE FROM memory_embeddings
+             WHERE workspace_id = ?1 AND entity_type = ?2 AND entity_id = ?3",
+            params![workspace_id, entity_type, entity_id],
+        ) {
+            Ok(_) => {}
+            Err(e) if is_no_such_table_err(&e) => {}
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => conn.execute_batch("RELEASE SAVEPOINT cw_forget_entity;")?,
+        Err(e) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT cw_forget_entity; RELEASE SAVEPOINT cw_forget_entity;",
+            );
+            return Err(e);
+        }
+    }
     conn.execute_batch("INSERT INTO memory_fts(memory_fts) VALUES('optimize');")?;
     checkpoint_truncate_with_retry(conn)
 }
@@ -782,10 +891,14 @@ pub(crate) fn delete_fts_entities(
         "DELETE FROM memory_fts
          WHERE workspace_id = ?1 AND entity_type = ?2 AND entity_id = ?3",
     )?;
-    let mut emb_stmt = tx.prepare(
+    let mut emb_stmt = match tx.prepare(
         "DELETE FROM memory_embeddings
          WHERE workspace_id = ?1 AND entity_type = ?2 AND entity_id = ?3",
-    ).ok();
+    ) {
+        Ok(s) => Some(s),
+        Err(e) if is_no_such_table_err(&e) => None,
+        Err(e) => return Err(e),
+    };
     for &id in ids {
         stmt.execute(params![workspace_id, entity_type, id])?;
         if let Some(ref mut es) = emb_stmt {
@@ -793,6 +906,25 @@ pub(crate) fn delete_fts_entities(
         }
     }
     Ok(())
+}
+
+/// Sweeps any orphaned rows in `memory_embeddings` whose source entity no longer exists in `memory_fts`
+/// (e.g., after an older v0.4 daemon/GC or race with concurrent `cw index`).
+pub(crate) fn cleanup_orphaned_embeddings(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    match tx.execute(
+        "DELETE FROM memory_embeddings
+         WHERE NOT EXISTS (
+           SELECT 1 FROM memory_fts f
+           WHERE f.workspace_id = memory_embeddings.workspace_id
+             AND f.entity_type = memory_embeddings.entity_type
+             AND f.entity_id = memory_embeddings.entity_id
+         )",
+        [],
+    ) {
+        Ok(n) => Ok(n),
+        Err(e) if is_no_such_table_err(&e) => Ok(0),
+        Err(e) => Err(e),
+    }
 }
 
 pub(crate) fn cleanup_orphaned_links(tx: &Transaction<'_>, workspace_id: i64) -> rusqlite::Result<()> {

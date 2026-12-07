@@ -15,7 +15,25 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: "1.100.0"
+          components: clippy
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --no-fail-fast
+
   build:
+    needs: verify
     strategy:
       fail-fast: false
       matrix:
@@ -23,15 +41,19 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: zip
-          - os: ubuntu-latest
+            rustflags: "-C target-feature=+crt-static"
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
+            rustflags: ""
           - os: macos-latest
             target: aarch64-apple-darwin
             archive: tar.gz
+            rustflags: ""
           - os: macos-latest
             target: x86_64-apple-darwin
             archive: tar.gz
+            rustflags: ""
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -39,6 +61,8 @@ jobs:
       - name: Resolve release tag and verify Cargo.toml version
         id: meta
         shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
@@ -49,8 +73,12 @@ jobs:
               echo "ERROR: tag $TAG does not match Cargo.toml workspace version $ACTUAL" >&2
               exit 1
             fi
-          elif [[ -n "${{ inputs.tag }}" ]]; then
-            TAG="${{ inputs.tag }}"
+          elif [[ -n "${INPUT_TAG:-}" ]]; then
+            if [[ ! "$INPUT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+              echo "ERROR: invalid tag input format '$INPUT_TAG'" >&2
+              exit 1
+            fi
+            TAG="$INPUT_TAG"
           else
             ACTUAL="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
             TAG="v${ACTUAL}-dryrun"
@@ -63,20 +91,41 @@ jobs:
           toolchain: "1.100.0"
           targets: ${{ matrix.target }}
 
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: release-${{ matrix.target }}
-
       - name: Build release binaries
-        run: cargo build --release --workspace --bins --target ${{ matrix.target }}
+        env:
+          TARGET: ${{ matrix.target }}
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: cargo build --release --workspace --bins --target "$TARGET"
+
+      - name: Verify Linux glibc compatibility
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          for bin in cw chronoweave-daemon chronoweave-mcp; do
+            MAX_GLIBC="$(objdump -T "target/${TARGET}/release/${bin}" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -uV | tail -n1 || true)"
+            echo "${bin} max GLIBC: ${MAX_GLIBC:-none}"
+            if [[ -n "$MAX_GLIBC" ]]; then
+              VER="${MAX_GLIBC#GLIBC_}"
+              TOP="$(printf '%s\n2.35\n' "$VER" | sort -V | tail -n1)"
+              if [[ "$TOP" != "2.35" ]]; then
+                echo "ERROR: ${bin} requires ${MAX_GLIBC} (> GLIBC_2.35)" >&2
+                exit 1
+              fi
+            fi
+          done
 
       - name: Package Windows archive
         if: matrix.archive == 'zip'
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          TARGET: ${{ matrix.target }}
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $target = "${{ matrix.target }}"
+          $tag = $env:RELEASE_TAG
+          $target = $env:TARGET
           $stage = Join-Path $PWD "dist/chronoweave-$tag-$target"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           $binDir = "target/$target/release"
@@ -91,10 +140,12 @@ jobs:
       - name: Package Unix archive
         if: matrix.archive == 'tar.gz'
         shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.meta.outputs.tag }}"
-          TARGET="${{ matrix.target }}"
+          TAG="$RELEASE_TAG"
           STAGE="dist/chronoweave-${TAG}-${TARGET}"
           mkdir -p "$STAGE"
           BIN_DIR="target/${TARGET}/release"
@@ -113,7 +164,7 @@ jobs:
 
   publish:
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     permissions:
       contents: write
     steps:
