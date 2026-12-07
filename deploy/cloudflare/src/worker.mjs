@@ -557,6 +557,11 @@ export default {
     }
 
     if (request.method === "POST" && url.pathname === "/api/webhooks/paddle") {
+      // Sandbox checkouts are free (public test cards): never sign real licenses for them.
+      if (env.PADDLE_ENV === "sandbox" && env.ALLOW_SANDBOX_FULFILLMENT !== "true") {
+        console.warn(JSON.stringify({ event: "paddle_webhook_sandbox_skipped" }));
+        return Response.json({ ok: true, skipped: "sandbox_fulfillment_disabled" });
+      }
       try {
         return await handlePaddleWebhook(request, env);
       } catch (err) {

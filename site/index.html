@@ -286,11 +286,12 @@
     const CW_CONFIG = {
       supportEmail: "contact@devry.online",
       paddleEnv: "sandbox", // "sandbox" or "production"
-      paddleClientToken: "test_e6874743e11e90cfbf983e7603d",   // e.g. "live_..." or "test_..."
+      // Empty until Paddle production approval: buttons fall back to mailto pre-order.
+      paddleClientToken: "",   // e.g. "live_..."
       paddlePrices: {
-        pro: "pri_01m97m4tjqrj1evxrt77884qak",
-        "pro-monthly": "pri_01m97m6xqatb2fb6qj4ptx0p8n",
-        team: "pri_01m97ma9z4hhamrssnarpsg6ga"
+        pro: "",
+        "pro-monthly": "",
+        team: ""
       },
       proCheckoutUrl: "",
       proMonthlyCheckoutUrl: "",
