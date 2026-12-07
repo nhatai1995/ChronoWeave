@@ -15,7 +15,7 @@ Coding agents break things in two predictable ways:
 
 ChronoWeave runs locally in the background, linking file edits, build/test runs, errors, and reverted paths into a **SQLite causal graph** paired with a **private zstd content-addressed store (CAS)** — giving you byte-exact rollback and giving **Claude Code**, **Cursor**, **Antigravity**, and **Claude Desktop** a compact `~1,200`-token **Work Capsule** via MCP.
 
-<!-- ![ChronoWeave Demo](docs/demo.gif) -->
+![ChronoWeave Demo](assets/demo.gif)
 
 ## Why ChronoWeave?
 
