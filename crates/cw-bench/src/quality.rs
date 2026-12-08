@@ -78,6 +78,11 @@ pub struct EdgeScore {
     pub exact: u64,
     /// Mean of 1 / |linked set| over found edges (1.0 = no extra links).
     pub mean_precision: f64,
+    /// Share of found edges whose ideal link sits in the top-confidence tier of its linked set.
+    pub top_tier_hit: f64,
+    /// Mean of [ideal in top tier] / |top tier| over found edges: precision a reader gets by
+    /// looking only at the highest-confidence links (equals `mean_precision` while confidence is flat).
+    pub top_tier_precision: f64,
     /// Extra links in found sets, by origin: `revert_rev`, `planted_other`, `real`, `other_cmd`.
     pub extras: BTreeMap<String, u64>,
     pub miss_by_design: u64,
@@ -85,10 +90,28 @@ pub struct EdgeScore {
     pub unexpected_hit: u64,
 }
 
+/// Linked node ids (ascending) with each one's highest link confidence.
+struct Linked {
+    ids: Vec<i64>,
+    confidence: Vec<f64>,
+}
+
+impl Linked {
+    fn contains(&self, id: &i64) -> bool {
+        self.ids.contains(id)
+    }
+
+    /// Ids whose confidence equals the set's maximum (confidences are a few named constants).
+    fn top_tier(&self) -> Vec<i64> {
+        let max = self.confidence.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        self.ids.iter().zip(&self.confidence).filter(|(_, &c)| (c - max).abs() < 1e-9).map(|(&id, _)| id).collect()
+    }
+}
+
 /// What cw-core linked for one episode and relation, against the one id the episode planted.
 struct Observation<'a> {
     expected: bool,
-    linked: &'a [i64],
+    linked: &'a Linked,
     ideal: i64,
 }
 
@@ -96,6 +119,8 @@ struct Observation<'a> {
 struct EdgeAcc {
     score: EdgeScore,
     precision_sum: f64,
+    top_hits: u64,
+    top_precision_sum: f64,
 }
 
 impl EdgeAcc {
@@ -116,17 +141,26 @@ impl EdgeAcc {
             return;
         }
         s.found += 1;
-        s.exact += u64::from(obs.linked.len() == 1);
-        self.precision_sum += 1.0 / obs.linked.len() as f64;
-        for &id in obs.linked.iter().filter(|&&id| id != obs.ideal) {
+        let ids = &obs.linked.ids;
+        s.exact += u64::from(ids.len() == 1);
+        self.precision_sum += 1.0 / ids.len() as f64;
+        let top = obs.linked.top_tier();
+        if top.contains(&obs.ideal) {
+            self.top_hits += 1;
+            self.top_precision_sum += 1.0 / top.len() as f64;
+        }
+        for &id in ids.iter().filter(|&&id| id != obs.ideal) {
             *s.extras.entry(classify(id).to_string()).or_insert(0) += 1;
         }
     }
 
     fn finish(mut self) -> EdgeScore {
         let s = &mut self.score;
+        let found = s.found.max(1) as f64;
         s.recall = s.found as f64 / s.expected.max(1) as f64;
-        s.mean_precision = self.precision_sum / s.found.max(1) as f64;
+        s.mean_precision = self.precision_sum / found;
+        s.top_tier_hit = self.top_hits as f64 / found;
+        s.top_tier_precision = self.top_precision_sum / found;
         self.score
     }
 }
@@ -159,7 +193,8 @@ impl ExclNoiseRecall {
     }
 }
 
-/// `corpora[].quality` (schema 4: adds `generic_file`, `generic_scope*`, `fixed_by_excl_noise`).
+/// `corpora[].quality` (schema 4: adds `generic_file`, `generic_scope*`, `fixed_by_excl_noise`;
+/// schema 5: adds `edges.*.top_tier_hit` / `top_tier_precision`).
 /// All ground truth is planted: see plan slice 3.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct QualityReport {
@@ -264,7 +299,7 @@ impl Scorer<'_> {
         let edited = self.sources_of("file_rev", fail, "EDITED_BEFORE")?;
         add("EDITED_BEFORE", Observation { expected: t.expected.edited_before, linked: &edited, ideal: t.h0_rev }, &classify);
         let mut stolen_by_noise = false;
-        for other in fixers.iter().filter(|&&c| c != t.pass_cmd) {
+        for other in fixers.ids.iter().filter(|&&c| c != t.pass_cmd) {
             let origin = if planted.cmds.contains(other) { "planted" } else { "noise" };
             stolen_by_noise |= origin == "noise";
             *acc.resolved_by_other.entry(origin.to_string()).or_insert(0) += 1;
@@ -292,26 +327,26 @@ impl Scorer<'_> {
         Ok(found.is_some())
     }
 
-    /// Ids of `source_type` nodes linked to `target` by `relation`, ascending.
-    fn sources_of(&self, source_type: &str, target: Node, relation: &str) -> BenchResult<Vec<i64>> {
+    /// `source_type` nodes linked to `target` by `relation`, ascending, with their best confidence.
+    fn sources_of(&self, source_type: &str, target: Node, relation: &str) -> BenchResult<Linked> {
         let mut stmt = self.conn.prepare(
-            "SELECT DISTINCT source_id FROM causal_links
+            "SELECT source_id, MAX(confidence) FROM causal_links
              WHERE workspace_id = ?1 AND source_type = ?2 AND target_type = ?3 AND target_id = ?4 AND relation = ?5
-             ORDER BY source_id",
+             GROUP BY source_id ORDER BY source_id",
         )?;
-        let rows = stmt.query_map(params![self.workspace_id, source_type, target.0, target.1, relation], |r| r.get(0))?;
-        Ok(rows.collect::<Result<Vec<i64>, _>>()?)
+        let rows = stmt.query_map(params![self.workspace_id, source_type, target.0, target.1, relation], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        collect_linked(rows)
     }
 
-    /// Ids of `target_type` nodes `source` links to by `relation`, ascending.
-    fn targets_of(&self, source: Node, target_type: &str, relation: &str) -> BenchResult<Vec<i64>> {
+    /// `target_type` nodes `source` links to by `relation`, ascending, with their best confidence.
+    fn targets_of(&self, source: Node, target_type: &str, relation: &str) -> BenchResult<Linked> {
         let mut stmt = self.conn.prepare(
-            "SELECT DISTINCT target_id FROM causal_links
+            "SELECT target_id, MAX(confidence) FROM causal_links
              WHERE workspace_id = ?1 AND source_type = ?2 AND source_id = ?3 AND target_type = ?4 AND relation = ?5
-             ORDER BY target_id",
+             GROUP BY target_id ORDER BY target_id",
         )?;
-        let rows = stmt.query_map(params![self.workspace_id, source.0, source.1, target_type, relation], |r| r.get(0))?;
-        Ok(rows.collect::<Result<Vec<i64>, _>>()?)
+        let rows = stmt.query_map(params![self.workspace_id, source.0, source.1, target_type, relation], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        collect_linked(rows)
     }
 
     /// 1-based rank of the failing command among the search hits, and how many hits came back.
@@ -321,6 +356,11 @@ impl Scorer<'_> {
         let rank = result.hits.iter().position(|h| h.entity_type == "cmd" && h.entity_id == fail_cmd).map(|p| p + 1);
         Ok((rank, result.hits.len()))
     }
+}
+
+fn collect_linked(rows: impl Iterator<Item = rusqlite::Result<(i64, f64)>>) -> BenchResult<Linked> {
+    let (ids, confidence) = rows.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
+    Ok(Linked { ids, confidence })
 }
 
 fn age_scores(buckets: &[RetrievalAcc; AGE_BUCKETS]) -> Vec<AgeScore> {
@@ -344,5 +384,30 @@ pub fn generic_phrase(runner: Runner) -> &'static str {
     match runner {
         Runner::Cargo => "mismatched types",
         Runner::Npm => "AssertionError",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn obs(linked: &Linked, ideal: i64) -> Observation<'_> {
+        Observation { expected: true, linked, ideal }
+    }
+
+    #[test]
+    fn top_tier_scores_only_the_highest_confidence_links() {
+        let tiered = Linked { ids: vec![1, 2, 3, 4], confidence: vec![0.3, 1.0, 0.6, 0.3] };
+        let flat = Linked { ids: vec![1, 2], confidence: vec![1.0, 1.0] };
+        let buried = Linked { ids: vec![1, 2], confidence: vec![1.0, 0.3] };
+        let mut acc = EdgeAcc::default();
+        acc.add(&obs(&tiered, 2), &|_| "real");
+        acc.add(&obs(&flat, 2), &|_| "real");
+        acc.add(&obs(&buried, 2), &|_| "real");
+        let s = acc.finish();
+        assert_eq!(s.found, 3);
+        assert!((s.mean_precision - (0.25 + 0.5 + 0.5) / 3.0).abs() < 1e-9);
+        assert!((s.top_tier_hit - 2.0 / 3.0).abs() < 1e-9);
+        assert!((s.top_tier_precision - (1.0 + 0.5 + 0.0) / 3.0).abs() < 1e-9);
     }
 }

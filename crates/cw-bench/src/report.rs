@@ -64,7 +64,7 @@ impl RunReport {
     pub fn new(meta: RunMeta, replay: ReplayOutcome) -> Self {
         let bytes_per_event = per_event(&replay);
         Self {
-            schema: 4,
+            schema: 5,
             tier: meta.tier,
             seed: meta.seed,
             target_events: meta.target_events,
@@ -139,7 +139,7 @@ fn render_quality(md: &mut String, c: &crate::replay::CorpusOutcome) {
     let _ = writeln!(md, "\n| Edge | expected | recall | exact | mean precision | extras | miss-by-design ok | unexpected |\n|---|---|---|---|---|---|---|---|");
     for (relation, s) in &q.edges {
         let extras: Vec<String> = s.extras.iter().map(|(k, v)| format!("{k} {v}")).collect();
-        let _ = writeln!(md, "| {relation} | {} | {:.2} | {} | {:.2} | {} | {}/{} | {} |", s.expected, s.recall, s.exact, s.mean_precision, extras.join(", "), s.correctly_missed, s.miss_by_design, s.unexpected_hit);
+        let _ = writeln!(md, "| {relation} | {} | {:.2} | {} | {:.2} | {:.2} | {:.2} | {} | {}/{} | {} |", s.expected, s.recall, s.exact, s.mean_precision, s.top_tier_hit, s.top_tier_precision, extras.join(", "), s.correctly_missed, s.miss_by_design, s.unexpected_hit);
     }
     let stolen: Vec<String> = q.fail_resolved_by_other.iter().map(|(k, v)| format!("{k} {v}")).collect();
     let _ = writeln!(md, "\nPlanted failures resolved by another command first: {}\n", if stolen.is_empty() { "none".to_string() } else { stolen.join(", ") });

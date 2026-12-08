@@ -135,6 +135,9 @@ fn every_variant_builds_exactly_its_expected_edges() {
         assert_eq!(e.recall, 1.0, "{relation}");
         assert_eq!(e.correctly_missed, e.miss_by_design, "{relation}");
         assert_eq!(e.unexpected_hit, 0, "{relation}");
+        // Baseline: cw-core writes one flat confidence per relation, so the top tier is the whole set.
+        assert_eq!(e.top_tier_hit, 1.0, "{relation}");
+        assert!((e.top_tier_precision - e.mean_precision).abs() < 1e-9, "{relation}");
     }
     let fixed_rev = &q.edges["FIXED_BY_rev"];
     assert_eq!(fixed_rev.extras.get("revert_rev").copied(), Some(fixed_rev.found), "revert rev is linked as a fixer too");
