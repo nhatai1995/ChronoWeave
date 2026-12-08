@@ -11,8 +11,11 @@ use crate::cas::CasStore;
 use crate::db::normalize_rel_path;
 use crate::git::{find_git_root, git_dirty_files};
 use crate::graph::{compute_unified_diff, latest_handoff, workspace_stats};
+use crate::query::linked_files_for_cmd;
 use crate::redactor::{shannon_entropy, SecretRedactor};
 
+/// Files listed per unresolved failure in the capsule.
+const CAPSULE_LINKED_FILES: usize = 5;
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
@@ -435,7 +438,7 @@ fn render_failures_section(
 
     let mut blocks = Vec::new();
     for (cmd_id, cmd, exit_code, extracted) in failures {
-        let linked = linked_files_for_cmd(conn, workspace_id, cmd_id)?;
+        let linked = linked_files_for_cmd(conn, workspace_id, (cmd_id, CAPSULE_LINKED_FILES))?;
         let code_str = exit_code.map_or("?".to_string(), |c| c.to_string());
         let mut entry = format!("[failed exit={code_str}] `{cmd}`");
         if !linked.is_empty() {
@@ -463,26 +466,6 @@ fn render_failures_section(
         &blocks.join("\n\n"),
         budget,
     )))
-}
-
-fn linked_files_for_cmd(
-    conn: &Connection,
-    workspace_id: i64,
-    cmd_id: i64,
-) -> rusqlite::Result<Vec<String>> {
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT r.rel_path FROM causal_links l
-         JOIN file_revisions r ON (
-             (l.source_type = 'file_rev' AND l.source_id = r.id AND l.target_type = 'cmd' AND l.target_id = ?2 AND l.relation = 'EDITED_BEFORE')
-             OR (l.source_type = 'cmd' AND l.source_id = ?2 AND l.target_type = 'file_rev' AND l.target_id = r.id AND l.relation = 'MENTIONED_IN_OUTPUT')
-         )
-         WHERE l.workspace_id = ?1
-         LIMIT 5",
-    )?;
-    let rows = stmt
-        .query_map(params![workspace_id, cmd_id], |r| r.get(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
 }
 
 fn render_reverted_section(

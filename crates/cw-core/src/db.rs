@@ -574,7 +574,9 @@ pub fn search_memory(
 }
 
 /// Searches `memory_fts` with `entity_type` and `created_at >= since_ms` filters pushed down into SQL
-/// BEFORE `LIMIT`, ordered newest-first by entity timestamp (`created_at DESC, rowid DESC`).
+/// BEFORE `LIMIT`. The keyword is split into terms (see `fts::split_query_terms`): rows holding
+/// every term come newest-first; if none do, rows holding any term come most-terms-first, then newest.
+/// A keyword under 3 chars (too short for trigram MATCH) uses escaped `LIKE`, newest-first.
 pub fn search_memory_filtered(
     conn: &Connection,
     workspace_id: i64,
@@ -589,42 +591,16 @@ pub fn search_memory_filtered(
     }
     let safe_limit = limit.clamp(1, 500) as i64;
 
-    if trimmed.chars().count() < 3 {
-        let escaped_like = trimmed
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let pattern = format!("%{escaped_like}%");
-        let mut stmt = conn.prepare(
-            "SELECT memory_fts.entity_type, memory_fts.entity_id, memory_fts.content
-             FROM memory_fts
-             LEFT JOIN file_revisions r
-               ON memory_fts.entity_type = 'file_rev'
-              AND r.workspace_id = memory_fts.workspace_id
-              AND r.id = memory_fts.entity_id
-             LEFT JOIN command_runs c
-               ON memory_fts.entity_type = 'cmd'
-              AND c.workspace_id = memory_fts.workspace_id
-              AND c.id = memory_fts.entity_id
-             LEFT JOIN handoffs h
-               ON memory_fts.entity_type = 'handoff'
-              AND h.workspace_id = memory_fts.workspace_id
-              AND h.id = memory_fts.entity_id
-             WHERE memory_fts.workspace_id = ?1
-               AND memory_fts.content LIKE ?2 ESCAPE '\\'
-               AND (?3 IS NULL OR memory_fts.entity_type = ?3)
-               AND (?4 IS NULL OR COALESCE(r.created_at, c.created_at, h.created_at) >= ?4)
-             ORDER BY COALESCE(r.created_at, c.created_at, h.created_at) DESC, memory_fts.rowid DESC
-             LIMIT ?5",
-        )?;
-        let rows = stmt.query_map(
-            params![workspace_id, pattern, entity_type, since_ms, safe_limit],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-        return rows.collect();
+    let terms = crate::fts::split_query_terms(trimmed);
+    if !terms.is_empty() {
+        let filter = crate::fts::FtsFilter { workspace_id, entity_type, since_ms, limit: safe_limit };
+        return crate::fts::search_terms(conn, &filter, &terms);
     }
-
-    let quoted = format!("\"{}\"", trimmed.replace('"', "\"\""));
+    let escaped_like = trimmed
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let pattern = format!("%{escaped_like}%");
     let mut stmt = conn.prepare(
         "SELECT memory_fts.entity_type, memory_fts.entity_id, memory_fts.content
          FROM memory_fts
@@ -641,14 +617,14 @@ pub fn search_memory_filtered(
           AND h.workspace_id = memory_fts.workspace_id
           AND h.id = memory_fts.entity_id
          WHERE memory_fts.workspace_id = ?1
-           AND memory_fts MATCH ?2
+           AND memory_fts.content LIKE ?2 ESCAPE '\\'
            AND (?3 IS NULL OR memory_fts.entity_type = ?3)
            AND (?4 IS NULL OR COALESCE(r.created_at, c.created_at, h.created_at) >= ?4)
          ORDER BY COALESCE(r.created_at, c.created_at, h.created_at) DESC, memory_fts.rowid DESC
          LIMIT ?5",
     )?;
     let rows = stmt.query_map(
-        params![workspace_id, quoted, entity_type, since_ms, safe_limit],
+        params![workspace_id, pattern, entity_type, since_ms, safe_limit],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     rows.collect()

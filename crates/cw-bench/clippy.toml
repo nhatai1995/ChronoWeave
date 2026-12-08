@@ -1,0 +1,5 @@
+# The benchmark must never read the user's real config.toml (spec AC-SAFE-04).
+disallowed-methods = [
+    { path = "cw_core::config::CwConfig::load_default", reason = "reads the real data dir; use CwConfig::default()" },
+    { path = "cw_core::config::data_dir", reason = "only safety::protected_roots may resolve the real data dir" },
+]

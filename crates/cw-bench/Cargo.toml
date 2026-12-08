@@ -1,0 +1,24 @@
+[package]
+name = "cw-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Deterministic, LLM-free engine benchmark for ChronoWeave (internal; never shipped)."
+
+[[bin]]
+name = "cw-bench"
+path = "src/main.rs"
+
+[dependencies]
+blake3 = "1"
+clap = { version = "4", features = ["derive"] }
+ctrlc = "3"
+cw-core = { path = "../cw-core" }
+dirs = "6"
+dunce = "1"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = "3"

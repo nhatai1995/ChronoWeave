@@ -5,6 +5,7 @@ members = [
     "crates/cw-cli",
     "crates/cw-mcp",
     "crates/cw-daemon",
+    "crates/cw-bench",
 ]
 
 [workspace.package]
