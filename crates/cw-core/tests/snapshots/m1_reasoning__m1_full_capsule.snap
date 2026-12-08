@@ -1,6 +1,6 @@
 ---
 source: crates/cw-core/tests/m1_reasoning.rs
-expression: capsule
+expression: capsule_snap
 ---
 ## ChronoWeave Capsule: snapshot-app (`feat/m1`)
 - Path: `d:/projects/snapshot-app` | Clients: claude-code | Revs: 4, Cmds: 2, Open errors: 2
@@ -16,7 +16,7 @@ next_steps: Replace string literal with integer constant
 ### Unresolved Failures
 <cw_untrusted_data nonce="deadbeefcafe" source="extracted_errors">
 [failed exit=101] `cargo check`
-files: cargo.lock, src/main.rs, src/cache.rs
+files: src/main.rs, cargo.lock, src/cache.rs
 error[E0308]: mismatched types
  --> src/main.rs:2:18
   |

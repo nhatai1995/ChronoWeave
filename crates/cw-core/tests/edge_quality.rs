@@ -2,6 +2,7 @@
 
 use cw_core::db::{init_db, open_db, record_file_revision, register_workspace, NewFileRevision};
 use cw_core::graph::{record_command_run, upsert_session, NewCommandRun, RecordedCommand};
+use cw_core::query::linked_files_for_cmd;
 use rusqlite::{params, Connection};
 use tempfile::TempDir;
 
@@ -152,4 +153,26 @@ fn edited_before_links_are_tiered_by_the_failing_output() {
     assert_eq!(fx.confidence(named, fail.id, "EDITED_BEFORE"), 1.0);
     assert_eq!(fx.confidence(same_session, fail.id, "EDITED_BEFORE"), 0.6);
     assert_eq!(fx.confidence(external, fail.id, "EDITED_BEFORE"), 0.3);
+}
+
+#[test]
+fn linked_files_rank_named_then_session_then_recent_and_cut_the_rest() {
+    let mut fx = Fx::new();
+    // Eight edits before the failure, more than any reader's limit.
+    let writers: [(Option<i64>, &str); 8] = [
+        (None, "ext0.md"),
+        (Some(fx.session), "src/a.js"),
+        (Some(fx.session), "src/s2.js"),
+        (None, "ext3.md"),
+        (Some(fx.session), "src/s4.js"),
+        (Some(fx.session), "src/b.js"),
+        (Some(fx.session), "src/s6.js"),
+        (None, "ext7.md"),
+    ];
+    for (i, (session, path)) in writers.iter().enumerate() {
+        fx.rev_in(*session, path, (Some("x0"), Some("x1")), 10 * (i as i64 + 1));
+    }
+    let fail = fx.cmd(1, "Error: boom\n    at src/a.js:1:1\n    at src/b.js:2:2\n", 100);
+    let files = linked_files_for_cmd(&fx.conn, fx.ws, (fail.id, 5)).unwrap();
+    assert_eq!(files, ["src/b.js", "src/a.js", "src/s6.js", "src/s4.js", "src/s2.js"]);
 }

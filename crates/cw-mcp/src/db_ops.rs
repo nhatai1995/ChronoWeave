@@ -9,11 +9,15 @@ use cw_core::git::{find_git_root, normalize_path, resolve_safe_workspace_rel_pat
 use cw_core::graph::{
     compute_unified_diff, find_workspace, save_handoff, WorkspaceInfo,
 };
-use cw_core::query::{query_hybrid_search_hits, HybridMode, SearchKindFilter, SearchQuery};
+use cw_core::query::{
+    linked_files_for_cmd, query_hybrid_search_hits, HybridMode, SearchKindFilter, SearchQuery,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 
 const MAX_HANDOFF_GOAL_CHARS: usize = 500;
 const MAX_HANDOFF_TEXT_CHARS: usize = 4000;
+/// Files listed per failure in `get_recent_failures`.
+const MCP_LINKED_FILES: usize = 6;
 
 #[derive(Debug, Clone)]
 pub struct McpConfig {
@@ -170,7 +174,7 @@ pub fn op_get_recent_failures(
 
     let mut entries = Vec::new();
     for (cmd_id, cmd, exit_code, status, extracted, dur_ms) in rows {
-        let files = query_linked_files(&ctx.conn, ws.id, cmd_id)?;
+        let files = linked_files_for_cmd(&ctx.conn, ws.id, (cmd_id, MCP_LINKED_FILES)).map_err(|e| e.to_string())?;
         let code_str = exit_code.map_or("?".to_string(), |c| c.to_string());
         let mut block = format!("- [{status} exit={code_str} {dur_ms}ms] `{cmd}`");
         if !files.is_empty() {
@@ -189,29 +193,6 @@ pub fn op_get_recent_failures(
     Ok(format!("## Recent Failures\n{wrapped}"))
 }
 
-fn query_linked_files(
-    conn: &Connection,
-    workspace_id: i64,
-    cmd_id: i64,
-) -> Result<Vec<String>, String> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT DISTINCT r.rel_path FROM causal_links l
-             JOIN file_revisions r ON (
-                 (l.source_type = 'file_rev' AND l.source_id = r.id AND l.target_type = 'cmd' AND l.target_id = ?2 AND l.relation = 'EDITED_BEFORE')
-                 OR (l.source_type = 'cmd' AND l.source_id = ?2 AND l.target_type = 'file_rev' AND l.target_id = r.id AND l.relation = 'MENTIONED_IN_OUTPUT')
-             )
-             WHERE l.workspace_id = ?1
-             LIMIT 6",
-        )
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(params![workspace_id, cmd_id], |r| r.get(0))
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<String>, _>>()
-        .map_err(|e| e.to_string())?;
-    Ok(rows)
-}
 
 type RevRow = (
     i64,

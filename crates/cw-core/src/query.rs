@@ -642,6 +642,30 @@ pub fn query_timeline(
     Ok(entries)
 }
 
+/// Files a command touched before running (`EDITED_BEFORE`) or named in its output
+/// (`MENTIONED_IN_OUTPUT`), one row per path: highest link confidence first, then most recent
+/// revision, so `limit` cuts the least likely causes.
+pub fn linked_files_for_cmd(
+    conn: &Connection,
+    workspace_id: i64,
+    (cmd_id, limit): (i64, usize),
+) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT r.rel_path FROM causal_links l
+         JOIN file_revisions r ON (
+             (l.source_type = 'file_rev' AND l.source_id = r.id AND l.target_type = 'cmd' AND l.target_id = ?2 AND l.relation = 'EDITED_BEFORE')
+             OR (l.source_type = 'cmd' AND l.source_id = ?2 AND l.target_type = 'file_rev' AND l.target_id = r.id AND l.relation = 'MENTIONED_IN_OUTPUT')
+         )
+         WHERE l.workspace_id = ?1
+         GROUP BY r.rel_path
+         ORDER BY MAX(l.confidence) DESC, MAX(r.id) DESC
+         LIMIT ?3",
+    )?;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let rows = stmt.query_map(params![workspace_id, cmd_id, limit], |r| r.get(0))?;
+    rows.collect()
+}
+
 fn attach_causal_links(
     conn: &Connection,
     workspace_id: i64,
@@ -669,7 +693,7 @@ fn attach_causal_links(
         "SELECT source_type, source_id, target_type, target_id, relation, confidence
          FROM causal_links
          WHERE workspace_id = ?1
-         ORDER BY id DESC",
+         ORDER BY confidence DESC, id DESC",
     )?;
     let rows = stmt.query_map(params![workspace_id], |r| {
         Ok((
