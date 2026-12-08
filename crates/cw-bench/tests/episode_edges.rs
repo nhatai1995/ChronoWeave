@@ -157,11 +157,12 @@ fn every_variant_builds_exactly_its_expected_edges() {
             assert!(content.contains(term), "episode {}: {term:?} not indexed", t.id);
         }
     }
-    // Baseline pinned on purpose: cw-core matches the whole query as one contiguous phrase, so
-    // "phrase + file" and "phrase + scope" find nothing. Update these when FTS splits terms (note
-    // trigram MATCH cannot match terms shorter than 3 chars, e.g. a 2-char scope).
-    assert_eq!(q.generic_file.recall_at_10, 0.0);
-    assert_eq!(q.generic_scope.recall_at_10, 0.0);
+    // cw-core ANDs the query terms (they need not be contiguous). Each file name belongs to one
+    // episode, so "phrase + file" finds every failure. All episodes here share scope "src", so
+    // "phrase + scope" is no sharper than the bare phrase: same 10-slot ceiling, newest first.
+    // (Trigram MATCH ignores terms shorter than 3 chars, e.g. a 2-char scope.)
+    assert_eq!(q.generic_file.recall_at_10, 1.0);
+    assert_eq!(q.generic_scope.recall_at_10, 10.0 / 40.0);
     for relation in ["FIXED_BY_cmd", "FIXED_BY_rev"] {
         let s = &q.fixed_by_excl_noise[relation];
         assert_eq!((s.excluded, s.recall), (0, 1.0), "{relation}: no noise, nothing excluded");

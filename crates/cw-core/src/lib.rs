@@ -5,6 +5,7 @@ pub mod config;
 pub mod db;
 pub mod extension;
 pub mod extractor;
+mod fts;
 pub mod gc;
 pub mod git;
 pub mod graph;
