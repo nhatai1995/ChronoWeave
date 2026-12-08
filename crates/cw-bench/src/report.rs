@@ -64,7 +64,7 @@ impl RunReport {
     pub fn new(meta: RunMeta, replay: ReplayOutcome) -> Self {
         let bytes_per_event = per_event(&replay);
         Self {
-            schema: 3,
+            schema: 4,
             tier: meta.tier,
             seed: meta.seed,
             target_events: meta.target_events,
@@ -131,7 +131,9 @@ fn render_quality(md: &mut String, c: &crate::replay::CorpusOutcome) {
     let _ = writeln!(md, "| Query tier | n | R@1 | R@5 | R@10 | MRR | mean hits |\n|---|---|---|---|---|---|---|");
     let tiers = [("unique".to_string(), &q.unique), ("generic".to_string(), &q.generic)].into_iter();
     let ages = q.generic_by_age.iter().map(|a| (format!("generic age {}/5 (1 = oldest)", a.bucket), &a.score));
-    for (name, s) in tiers.chain(ages) {
+    let context = [("generic + file".to_string(), &q.generic_file), ("generic + scope".to_string(), &q.generic_scope)].into_iter();
+    let scope_ages = q.generic_scope_by_age.iter().map(|a| (format!("generic + scope age {}/5", a.bucket), &a.score));
+    for (name, s) in tiers.chain(ages).chain(context).chain(scope_ages) {
         let _ = writeln!(md, "| {name} | {} | {:.2} | {:.2} | {:.2} | {:.2} | {:.1} |", s.queries, s.recall_at_1, s.recall_at_5, s.recall_at_10, s.mrr, s.mean_hits);
     }
     let _ = writeln!(md, "\n| Edge | expected | recall | exact | mean precision | extras | miss-by-design ok | unexpected |\n|---|---|---|---|---|---|---|---|");
@@ -141,6 +143,12 @@ fn render_quality(md: &mut String, c: &crate::replay::CorpusOutcome) {
     }
     let stolen: Vec<String> = q.fail_resolved_by_other.iter().map(|(k, v)| format!("{k} {v}")).collect();
     let _ = writeln!(md, "\nPlanted failures resolved by another command first: {}\n", if stolen.is_empty() { "none".to_string() } else { stolen.join(", ") });
+    let _ = writeln!(md, "| FIXED_BY without noise-resolved episodes | expected | excluded | recall |\n|---|---|---|---|");
+    for (relation, s) in &q.fixed_by_excl_noise {
+        let recall = if s.expected == 0 { "n/a".to_string() } else { format!("{:.2}", s.recall) };
+        let _ = writeln!(md, "| {relation} | {} | {} | {recall} |", s.expected, s.excluded);
+    }
+    md.push('\n');
 }
 
 fn render_storage(md: &mut String, report: &RunReport) {

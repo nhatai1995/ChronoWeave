@@ -8,7 +8,7 @@ use std::process::Command;
 
 use cw_bench::episode::{EpisodePlan, EpisodeRunner, EpisodeSink, EpisodeTruth, Variant};
 use cw_bench::noise::{Runner, SimCommand};
-use cw_bench::quality::Scorer;
+use cw_bench::quality::{file_query, generic_phrase, Scorer};
 use cw_bench::BenchResult;
 use cw_core::cas::CasStore;
 use cw_core::config::CwConfig;
@@ -141,6 +141,33 @@ fn every_variant_builds_exactly_its_expected_edges() {
     // Generic phrase is shared by every planted failure: recency ranking keeps only the newest 10.
     assert_eq!(q.generic.recall_at_10, 10.0 / 40.0);
     assert!(q.fail_resolved_by_other.is_empty());
+
+    // Context probes only make sense if every term is indexed for the failing command.
+    for t in &runner.truths {
+        let content: String = sink
+            .conn
+            .query_row(
+                "SELECT content FROM memory_fts WHERE workspace_id = ?1 AND entity_type = 'cmd' AND entity_id = ?2",
+                rusqlite::params![ws, t.fail_cmd],
+                |r| r.get(0),
+            )
+            .expect("fail cmd indexed");
+        let file_name = t.rel_path.rsplit('/').next().expect("file name");
+        for term in [generic_phrase(Runner::Cargo), file_name, t.scope.as_str()] {
+            assert!(content.contains(term), "episode {}: {term:?} not indexed", t.id);
+        }
+    }
+    // Baseline pinned on purpose: cw-core matches the whole query as one contiguous phrase, so
+    // "phrase + file" and "phrase + scope" find nothing. Update these when FTS splits terms (note
+    // trigram MATCH cannot match terms shorter than 3 chars, e.g. a 2-char scope).
+    assert_eq!(q.generic_file.recall_at_10, 0.0);
+    assert_eq!(q.generic_scope.recall_at_10, 0.0);
+    for relation in ["FIXED_BY_cmd", "FIXED_BY_rev"] {
+        let s = &q.fixed_by_excl_noise[relation];
+        assert_eq!((s.excluded, s.recall), (0, 1.0), "{relation}: no noise, nothing excluded");
+        assert_eq!(s.expected, q.edges[relation].expected, "{relation}");
+    }
+    assert_eq!(file_query(Runner::Cargo, "src/__cwb_ep1.rs"), "mismatched types __cwb_ep1.rs");
 }
 
 #[test]
@@ -167,6 +194,7 @@ fn noise_pass_with_a_prefix_fingerprint_steals_the_planted_failure() {
     let pass_cmd = run(&mut sink, "cargo test -p src ep0", 0);
     let truth = EpisodeTruth {
         id: 0, variant: Variant::ExpectedHit, start_commit: 1, expected: Variant::ExpectedHit.expected(),
+        rel_path: rel.into(), scope: "src".into(),
         file_stem: "__cwb_ep0".into(), unique_token: "cwbtokdeadbeef".into(),
         h0_rev, h1_rev, revert_rev, h2_rev, fail_cmd, pass_cmd,
     };
@@ -178,4 +206,8 @@ fn noise_pass_with_a_prefix_fingerprint_steals_the_planted_failure() {
     assert_eq!(q.edges["FIXED_BY_cmd"].found, 0, "the real pass finds nothing left to fix");
     assert_eq!(q.edges["FIXED_BY_rev"].found, 0, "h2 came after the noise pass resolved the failure");
     assert_eq!(q.edges["REVERTED"].found, 1);
+    for relation in ["FIXED_BY_cmd", "FIXED_BY_rev"] {
+        let s = &q.fixed_by_excl_noise[relation];
+        assert_eq!((s.expected, s.excluded, s.found), (0, 1, 0), "{relation}: the stolen episode is left out");
+    }
 }

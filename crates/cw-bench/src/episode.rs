@@ -85,6 +85,8 @@ pub struct EpisodeSpec {
     pub id: u32,
     pub variant: Variant,
     pub rel_path: String,
+    /// Top-level dir of `rel_path` (`"root"` at the repo root); also part of the test command.
+    pub scope: String,
     pub file_stem: String,
     pub unique_token: String,
     pub h0: String,
@@ -135,6 +137,7 @@ pub fn make_spec(rng: &mut SplitMix64, input: &SpecInput<'_>) -> EpisodeSpec {
         id: input.id,
         variant,
         rel_path,
+        scope,
         file_stem,
         unique_token,
         h0,
@@ -227,6 +230,8 @@ pub struct EpisodeTruth {
     pub variant: Variant,
     pub start_commit: usize,
     pub expected: ExpectedEdges,
+    pub rel_path: String,
+    pub scope: String,
     pub file_stem: String,
     pub unique_token: String,
     pub h0_rev: i64,
@@ -358,6 +363,8 @@ impl EpisodeRunner {
             variant: a.spec.variant,
             start_commit: a.start_commit,
             expected: a.spec.variant.expected(),
+            rel_path: a.spec.rel_path,
+            scope: a.spec.scope,
             file_stem: a.spec.file_stem,
             unique_token: a.spec.unique_token,
             h0_rev: a.h0_rev,
@@ -395,6 +402,7 @@ mod tests {
         for s in &specs {
             assert!(s.h0 != s.h1 && s.h1 != s.h2 && s.h0 != s.h2, "episode {}", s.id);
             assert_eq!(s.rel_path, format!("crates/__cwb_ep{}.rs", s.id));
+            assert_eq!(s.scope, "crates");
             assert!(s.fail.output.contains(&s.unique_token) && s.fail.output.contains(&s.rel_path));
             match s.variant {
                 Variant::NearRevert => assert_eq!(s.revert.len(), s.h0.len() + 1),
@@ -411,6 +419,7 @@ mod tests {
     fn root_level_touch_plants_at_root() {
         let s = make_spec(&mut SplitMix64::new(1), &SpecInput { id: 0, runner: Runner::Npm, touched: "package.json" });
         assert_eq!(s.rel_path, "__cwb_ep0.ts");
+        assert_eq!(s.scope, "root");
         assert!(s.fail.command.starts_with("npm test -- root ep0"));
     }
 

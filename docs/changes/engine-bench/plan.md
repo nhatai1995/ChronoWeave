@@ -192,3 +192,17 @@ Rủi ro / đã cân nhắc & loại bỏ:
   2. FIXED_BY chỉ giữ rev cùng path với path được nhắc trong lỗi, hoặc hạ confidence cho rev khác path.
   3. Siết match prefix fingerprint.
   4. `query_linked_files` thêm `ORDER BY`.
+
+## Bench-fix: sửa thước đo trước khi sửa cw-core (2026-12-08)
+- Lý do: câu lỗi chung là cùng một chuỗi trong mọi lỗi, nên R@10 bị chặn ở 10/N với mọi cách xếp hạng. Đổi sang bm25 sẽ không hiện ra trên số đo. Ledger Q6, Q7.
+- Hai probe mới:
+  - "phrase + tên file có đuôi" (`generic_file`): đo việc tách từ khóa.
+  - "phrase + scope dir" (`generic_scope`, kèm chia theo tuổi): đo xếp hạng giữa nhiều ứng viên.
+- `fixed_by_excl_noise` là FIXED_BY recall sau khi bỏ các episode bị lệnh noise giải trước. Noise pass ngẫu nhiên, không theo nội dung file, nên các ca này một phần là artifact. Recall thô vẫn nằm trong `edges`.
+- JSON report lên schema 4, chỉ thêm field.
+- **Kết quả smoke Rydex (seed 1, runner Npm):**
+  - `event_stream_hash` 205758e2…, `db_row_counts` và mọi chỉ số cũ trùng run chốt slice 3 (s3-e/s3-f).
+  - Hai run bench-fix-b và bench-fix-c trùng nhau.
+  - Baseline: `generic_file` và `generic_scope` có R@10 = 0,00 trên 33/33 episode ở mọi nhóm tuổi. Nguyên nhân: cw-core khớp cả query như một cụm liền nhau.
+  - FIXED_BY đã loại noise: cmd và rev đều expected 27, excluded 3, recall 1,00, so với recall thô 0,90. Kết luận: cả 3 miss đều do noise giải trước.
+- Test `episode_edges` pin baseline 0 của 2 probe. Bản sửa FTS phải cập nhật test này kèm số mới.

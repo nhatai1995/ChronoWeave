@@ -131,7 +131,7 @@ fn ac_safe_05_ac_safe_06_ac_safe_12_replays_fixture_deterministically_without_to
 
     let r1 = read_results(&out1);
     let r2 = read_results(&out2);
-    assert_eq!(r1["schema"], 3);
+    assert_eq!(r1["schema"], 4);
     assert_eq!(r1["stopped_reason"], "history_exhausted");
     let corpus = &r1["corpora"][0];
     assert_eq!(corpus["commits_replayed"], 5);

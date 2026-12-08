@@ -131,16 +131,52 @@ impl EdgeAcc {
     }
 }
 
-/// `corpora[].quality` (schema 3). All ground truth is planted: see plan slice 3.
+/// FIXED_BY recall with episodes left out when a noise command resolved the planted failure
+/// first: noise passes are random, not tied to file contents, so those steals are partly a bench
+/// artifact. Raw recall stays in `edges`. An episode a noise command touched is left out even if
+/// its own pass is linked too.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ExclNoiseRecall {
+    pub expected: u64,
+    pub excluded: u64,
+    pub found: u64,
+    pub recall: f64,
+}
+
+impl ExclNoiseRecall {
+    fn add(&mut self, stolen_by_noise: bool, found: bool) {
+        if stolen_by_noise {
+            self.excluded += 1;
+            return;
+        }
+        self.expected += 1;
+        self.found += u64::from(found);
+    }
+
+    fn finish(mut self) -> Self {
+        self.recall = self.found as f64 / self.expected.max(1) as f64;
+        self
+    }
+}
+
+/// `corpora[].quality` (schema 4: adds `generic_file`, `generic_scope*`, `fixed_by_excl_noise`).
+/// All ground truth is planted: see plan slice 3.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct QualityReport {
     pub episodes: u64,
     pub unique: RetrievalScore,
     pub generic: RetrievalScore,
     pub generic_by_age: Vec<AgeScore>,
+    /// Generic phrase plus the planted file name: needs multi-term matching, not a contiguous phrase.
+    pub generic_file: RetrievalScore,
+    /// Generic phrase plus the scope dir shared by many failures: tests ranking among candidates.
+    pub generic_scope: RetrievalScore,
+    pub generic_scope_by_age: Vec<AgeScore>,
     pub edges: BTreeMap<String, EdgeScore>,
     /// Planted failures that another command resolved first (fingerprint prefix match), by origin.
     pub fail_resolved_by_other: BTreeMap<String, u64>,
+    /// `FIXED_BY_cmd` / `FIXED_BY_rev` recall without noise-resolved episodes.
+    pub fixed_by_excl_noise: BTreeMap<String, ExclNoiseRecall>,
 }
 
 /// Ids of every planted revision and command, to tell planted extras from real ones.
@@ -154,8 +190,12 @@ struct Accumulators {
     unique: RetrievalAcc,
     generic: RetrievalAcc,
     by_age: [RetrievalAcc; AGE_BUCKETS],
+    generic_file: RetrievalAcc,
+    generic_scope: RetrievalAcc,
+    scope_by_age: [RetrievalAcc; AGE_BUCKETS],
     edges: BTreeMap<&'static str, EdgeAcc>,
     resolved_by_other: BTreeMap<String, u64>,
+    excl_noise: BTreeMap<&'static str, ExclNoiseRecall>,
 }
 
 /// Read-only scoring context for one workspace.
@@ -181,15 +221,13 @@ impl Scorer<'_> {
             episodes: truths.len() as u64,
             unique: acc.unique.finish(),
             generic: acc.generic.finish(),
-            generic_by_age: acc
-                .by_age
-                .iter()
-                .enumerate()
-                .filter(|(_, a)| !a.ranks.is_empty())
-                .map(|(i, a)| AgeScore { bucket: i + 1, score: a.finish() })
-                .collect(),
+            generic_by_age: age_scores(&acc.by_age),
+            generic_file: acc.generic_file.finish(),
+            generic_scope: acc.generic_scope.finish(),
+            generic_scope_by_age: age_scores(&acc.scope_by_age),
             edges: acc.edges.into_iter().map(|(k, v)| (k.to_string(), v.finish())).collect(),
             fail_resolved_by_other: acc.resolved_by_other,
+            fixed_by_excl_noise: acc.excl_noise.into_iter().map(|(k, v)| (k.to_string(), v.finish())).collect(),
         })
     }
 
@@ -199,6 +237,11 @@ impl Scorer<'_> {
         let (rank, hits) = self.rank_of(generic_phrase(self.runner), t.fail_cmd)?;
         acc.generic.add(rank, hits);
         acc.by_age[age_bucket].add(rank, hits);
+        let (rank, hits) = self.rank_of(&file_query(self.runner, &t.rel_path), t.fail_cmd)?;
+        acc.generic_file.add(rank, hits);
+        let (rank, hits) = self.rank_of(&format!("{} {}", generic_phrase(self.runner), t.scope), t.fail_cmd)?;
+        acc.generic_scope.add(rank, hits);
+        acc.scope_by_age[age_bucket].add(rank, hits);
         Ok(())
     }
 
@@ -220,9 +263,15 @@ impl Scorer<'_> {
         add("FIXED_BY_cmd", Observation { expected: t.expected.fixed_by, linked: &fixers, ideal: t.pass_cmd }, &|_| "other_cmd");
         let edited = self.sources_of("file_rev", fail, "EDITED_BEFORE")?;
         add("EDITED_BEFORE", Observation { expected: t.expected.edited_before, linked: &edited, ideal: t.h0_rev }, &classify);
+        let mut stolen_by_noise = false;
         for other in fixers.iter().filter(|&&c| c != t.pass_cmd) {
             let origin = if planted.cmds.contains(other) { "planted" } else { "noise" };
+            stolen_by_noise |= origin == "noise";
             *acc.resolved_by_other.entry(origin.to_string()).or_insert(0) += 1;
+        }
+        if t.expected.fixed_by {
+            acc.excl_noise.entry("FIXED_BY_cmd").or_default().add(stolen_by_noise, fixers.contains(&t.pass_cmd));
+            acc.excl_noise.entry("FIXED_BY_rev").or_default().add(stolen_by_noise, fixed_revs.contains(&t.h2_rev));
         }
         Ok(())
     }
@@ -272,6 +321,22 @@ impl Scorer<'_> {
         let rank = result.hits.iter().position(|h| h.entity_type == "cmd" && h.entity_id == fail_cmd).map(|p| p + 1);
         Ok((rank, result.hits.len()))
     }
+}
+
+fn age_scores(buckets: &[RetrievalAcc; AGE_BUCKETS]) -> Vec<AgeScore> {
+    buckets
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| !a.ranks.is_empty())
+        .map(|(i, a)| AgeScore { bucket: i + 1, score: a.finish() })
+        .collect()
+}
+
+/// Generic phrase plus the file name with its extension: the bare stem `__cwb_ep1` is a
+/// substring of `__cwb_ep10`..`19` and would match their failures too.
+pub fn file_query(runner: Runner, rel_path: &str) -> String {
+    let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    format!("{} {file_name}", generic_phrase(runner))
 }
 
 /// The error phrase planted and noise failures share for a runner (see `noise.rs`, `episode.rs`).
