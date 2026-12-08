@@ -304,6 +304,12 @@ impl Scorer<'_> {
             stolen_by_noise |= origin == "noise";
             *acc.resolved_by_other.entry(origin.to_string()).or_insert(0) += 1;
         }
+        // A pass over reverted code marks the failure flaky without a link. Only a noise pass can:
+        // the planted pass follows H2 (never H0) and other episodes' fingerprints never prefix-match.
+        if fixers.ids.is_empty() && self.status_of(t.fail_cmd)? == "resolved_flaky" {
+            stolen_by_noise = true;
+            *acc.resolved_by_other.entry("noise".to_string()).or_insert(0) += 1;
+        }
         if t.expected.fixed_by {
             acc.excl_noise.entry("FIXED_BY_cmd").or_default().add(stolen_by_noise, fixers.contains(&t.pass_cmd));
             acc.excl_noise.entry("FIXED_BY_rev").or_default().add(stolen_by_noise, fixed_revs.contains(&t.h2_rev));
@@ -328,6 +334,10 @@ impl Scorer<'_> {
     }
 
     /// `source_type` nodes linked to `target` by `relation`, ascending, with their best confidence.
+    fn status_of(&self, cmd_id: i64) -> BenchResult<String> {
+        Ok(self.conn.query_row("SELECT status FROM command_runs WHERE id = ?1", params![cmd_id], |r| r.get(0))?)
+    }
+
     fn sources_of(&self, source_type: &str, target: Node, relation: &str) -> BenchResult<Linked> {
         let mut stmt = self.conn.prepare(
             "SELECT source_id, MAX(confidence) FROM causal_links

@@ -228,3 +228,8 @@ Rủi ro / đã cân nhắc & loại bỏ:
 ## Trích path từ dòng FAIL/FAILED (2026-12-08)
 - Bỏ bước 4 (siết prefix fingerprint): 3 ca noise có đuôi là filter test `epN`, luật "filter thì cho, flag thì chặn" vẫn cho giải, và giải như vậy là đúng ngữ nghĩa. Bench không đo được.
 - Thay vào: `extract_mentioned_paths` nhận dạng `FAIL <file>` (jest/vitest) và `FAILED <file>::<test>` (pytest) khi không có số dòng, để tier 1,0 đúng với output thật. Test ở `tests/edge_quality.rs`. Smoke `fail-path-a` trùng `edge-tier-a` (đúng dự kiến). Review `reviews/2026-12-08_review_fail-path.md`.
+
+## Q9 đổi: sửa rồi revert hết → resolved_flaky (2026-12-08)
+- cw-core: lệnh pass mà `net_effective_revs` rỗng (không sửa gì, hoặc sửa rồi trả về y nguyên) thì đánh lỗi trước là `resolved_flaky`, không gắn cạnh `FIXED_BY` nào. Hash không rõ vẫn tính là sửa thật.
+- Bench: lỗi planted bị noise pass đánh flaky (không có cạnh) nay vẫn được đếm vào `fail_resolved_by_other.noise`; trước đó scorer chỉ nhận ra "bị cướp" qua cạnh `FIXED_BY`.
+- Smoke `q9-flaky-a` trùng `fail-path-a` (hash, số dòng DB, quality): không cửa sổ nào rơi vào ca này. Review `reviews/2026-12-08_review_q9-flaky.md`.

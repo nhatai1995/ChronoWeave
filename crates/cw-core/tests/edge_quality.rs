@@ -114,16 +114,28 @@ fn revert_to_baseline_then_fix_links_only_the_fix() {
 }
 
 #[test]
-fn edits_that_cancel_out_resolve_without_rev_links() {
+fn edits_that_cancel_out_mark_the_failure_flaky() {
     let mut fx = Fx::new();
     let fail = fx.cmd(1, FAIL_OUT, 0);
     fx.rev("src/app.js", (Some("h0"), Some("h1")), 100);
     fx.rev("src/app.js", (Some("h1"), Some("h0")), 200);
     let pass = fx.cmd(0, "ok\n", 300);
     assert!(fx.rev_sources(fail.id, "FIXED_BY").is_empty());
-    // Decision Q9: an edit was attempted, so this is not flaky.
+    // Decision Q9 (revised): the code is back where it failed, so the pass is flaky.
+    assert_eq!(pass.marked_flaky_id, Some(fail.id));
+    assert!(pass.fixed_command_ids.is_empty());
+    assert_eq!(fx.status(fail.id), "resolved_flaky");
+}
+
+#[test]
+fn an_edit_to_unknown_content_still_counts_as_a_fix() {
+    let mut fx = Fx::new();
+    let fail = fx.cmd(1, FAIL_OUT, 0);
+    // e.g. the file became binary or oversized: its new content has no hash to compare.
+    let edit = fx.rev("src/app.js", (Some("h0"), None), 100);
+    let pass = fx.cmd(0, "ok\n", 300);
     assert_eq!(pass.marked_flaky_id, None);
-    assert_eq!(pass.fixed_command_ids, vec![fail.id]);
+    assert_eq!(fx.rev_sources(fail.id, "FIXED_BY"), vec![edit]);
     assert_eq!(fx.status(fail.id), "resolved");
 }
 

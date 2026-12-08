@@ -673,8 +673,9 @@ fn resolve_prior_failures(
     let prev_fail_id = prev_fail.id;
 
     let candidates = fix_candidate_revs(tx, workspace_id, prev_fail.seq, cmd_seq)?;
-    // Flaky means nothing was edited in between; edits that cancel out still count as an attempt.
-    if candidates.iter().all(|c| c.excluded) {
+    // Flaky: the code passes as it was when it failed (no edit, or edits that cancel out; Q9).
+    let effective = net_effective_revs(&candidates);
+    if effective.is_empty() {
         tx.execute(
             "UPDATE command_runs SET status = 'resolved_flaky' WHERE id = ?1",
             params![prev_fail_id],
@@ -686,7 +687,6 @@ fn resolve_prior_failures(
     for &fid in &failed_ids {
         insert_causal_link(tx, workspace_id, "cmd", fid, "cmd", cmd_id, "FIXED_BY", 1.0, ended_at)?;
     }
-    let effective = net_effective_revs(&candidates);
     for c in candidates.iter().filter(|c| effective.contains(&c.id)) {
         insert_causal_link(
             tx,
