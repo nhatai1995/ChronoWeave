@@ -645,6 +645,7 @@ pub fn query_timeline(
 /// Files a command touched before running (`EDITED_BEFORE`) or named in its output
 /// (`MENTIONED_IN_OUTPUT`), one row per path: highest link confidence first, then most recent
 /// revision, so `limit` cuts the least likely causes.
+/// `MENTIONED_IN_OUTPUT` (1.0 / 0.4) and `EDITED_BEFORE` tiers (1.0 / 0.6 / 0.3) share one scale here.
 pub fn linked_files_for_cmd(
     conn: &Connection,
     workspace_id: i64,

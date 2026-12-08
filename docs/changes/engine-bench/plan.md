@@ -206,3 +206,21 @@ Rủi ro / đã cân nhắc & loại bỏ:
   - Baseline: `generic_file` và `generic_scope` có R@10 = 0,00 trên 33/33 episode ở mọi nhóm tuổi. Nguyên nhân: cw-core khớp cả query như một cụm liền nhau.
   - FIXED_BY đã loại noise: cmd và rev đều expected 27, excluded 3, recall 1,00, so với recall thô 0,90. Kết luận: cả 3 miss đều do noise giải trước.
 - Test `episode_edges` pin baseline 0 của 2 probe. Bản sửa FTS phải cập nhật test này kèm số mới.
+
+## Cạnh: net diff, chia bậc confidence, ORDER BY lúc đọc (2026-12-08)
+- Quyết định: ledger Q9–Q12. Commit `fae4123`, `c777123`, `8d9a578`, `5ba14e7`, `329fde3`.
+- **Bench đo trước** (schema 5, chỉ thêm field): `top_tier_hit` và `top_tier_precision` theo từng relation. Chỉ số này tính precision khi người đọc chỉ nhìn nhóm link có confidence cao nhất. Lý do thêm: `mean_precision` = 1/|tập link| không xét confidence. Đã loại hit@1 theo (confidence, id), vì ở baseline nó đã bằng 1,0 (H2 luôn là rev cuối).
+- **Net diff (giữ hậu tố)** cho nguồn FIXED_BY_rev: xét theo từng path, bỏ mọi rev tính đến lần cuối file quay về nội dung lúc bắt đầu cửa sổ. Hash NULL không bao giờ được coi là bằng nhau. Luật so đầu/cuối path (bản đề xuất đầu tiên) không loại được revert, vì path planted đi H0 → H1 → H0 → H2. Fail → sửa → revert → pass thì giữ `resolved`, không gắn cạnh rev (Q9). Chỉ áp cho FIXED_BY (Q10).
+- **Tier** 1,0 / 0,6 / 0,3 (Q11): path có trong output lỗi / cùng session / còn lại. Áp cho EDITED_BEFORE và FIXED_BY_rev; không lọc gì, recall giữ nguyên. Path lấy bằng cách trích lại từ `extracted_errors` + `output_excerpt` đã lưu, không lấy từ link MENTIONED. Nhờ vậy, lỗi nhắc một file mà lúc fail chưa từng có rev vẫn được xếp bậc đúng.
+- **Lúc đọc:** `cw_core::query::linked_files_for_cmd` thay hai truy vấn song sinh ở MCP (limit 6) và capsule (limit 5). Xếp theo MAX(confidence) giảm dần, rồi theo rev mới nhất. DB cũ chỉ được lợi phần thứ tự này (Q12).
+- **Smoke Rydex seed 1, runner Npm.** Mọi run đều có hash `205758e2…`, recall không đổi: FIXED_BY 0,90 thô, 1,00 khi loại noise; EDITED_BEFORE 1,00.
+
+  | Run | FIXED_BY_rev mean prec | FIXED_BY_rev top-tier prec | EDITED_BEFORE top-tier prec | revert_rev extras | causal_links |
+  |---|---|---|---|---|---|
+  | edge-base-a (trước) | 0,28 | 0,28 | 0,10 | 27 | 5586 |
+  | edge-netdiff-a | 0,50 | 0,50 | 0,10 | 3 | 5555 |
+  | edge-tier-a | 0,50 | 0,93 | 1,00 | 3 | 5555 |
+
+  - 3 `revert_rev` còn lại đều là biến thể `near_revert` (lệch H0 một byte). Đây là thay đổi thật nên được giữ, đúng luật.
+  - `causal_links` giảm 31: 27 cạnh ở episode planted, 4 ở các cửa sổ có rev thật cũng quay về baseline.
+- **Giới hạn:** output lỗi planted luôn nhắc path planted, nên tier 1,0 chắc chắn thắng trên bench. Vì vậy cần test cw-core cho ca sửa ở file khác (`tests/edge_quality.rs`). Bộ trích path chỉ nhận dạng `path:line`. Dòng `FAIL src/x.test.js` không có số dòng thì không được tính là "nhắc".

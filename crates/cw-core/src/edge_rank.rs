@@ -1,7 +1,7 @@
 //! Pure rules that decide which revisions become causal-link sources, kept apart from the SQL in
 //! `graph.rs` so they can be unit-tested.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// The failing command's output names the revision's path.
 pub(crate) const TIER_MENTIONED: f64 = 1.0;
@@ -50,7 +50,7 @@ pub(crate) struct FixCandidate {
 /// Revisions that can have fixed the failure: per path, drop every revision up to and including
 /// the last one that brought the file back to its content before the window. A path that ends
 /// where it started contributes nothing. Unknown hashes (`None`) never compare equal.
-pub(crate) fn net_effective_revs(candidates: &[FixCandidate]) -> Vec<i64> {
+pub(crate) fn net_effective_revs(candidates: &[FixCandidate]) -> HashSet<i64> {
     let mut baseline: HashMap<&str, Option<&str>> = HashMap::new();
     let mut last_return: HashMap<&str, usize> = HashMap::new();
     for (i, c) in candidates.iter().enumerate() {
@@ -82,6 +82,12 @@ mod tests {
         }
     }
 
+    fn effective(revs: &[FixCandidate]) -> Vec<i64> {
+        let mut ids: Vec<i64> = net_effective_revs(revs).into_iter().collect();
+        ids.sort_unstable();
+        ids
+    }
+
     fn reverted(mut c: FixCandidate) -> FixCandidate {
         c.excluded = true;
         c
@@ -96,13 +102,13 @@ mod tests {
             rev(3, "b.rs", Some("x0"), Some("x1")),
             rev(4, "a.rs", Some("h0"), Some("h2")),
         ];
-        assert_eq!(net_effective_revs(&revs), vec![3, 4]);
+        assert_eq!(effective(&revs), vec![3, 4]);
     }
 
     #[test]
     fn drops_a_path_that_ends_where_it_started() {
         let revs = [rev(1, "a.rs", Some("h0"), Some("h1")), rev(2, "a.rs", Some("h1"), Some("h0"))];
-        assert!(net_effective_revs(&revs).is_empty());
+        assert!(effective(&revs).is_empty());
     }
 
     #[test]
@@ -113,21 +119,21 @@ mod tests {
             rev(2, "a.rs", Some("B"), Some("A")),
             rev(3, "a.rs", Some("A"), Some("C")),
         ];
-        assert_eq!(net_effective_revs(&revs), vec![3]);
+        assert_eq!(effective(&revs), vec![3]);
     }
 
     #[test]
     fn unknown_hashes_never_count_as_a_return() {
         // Created then deleted: both ends unknown, so nothing is dropped.
         let revs = [rev(1, "new.rs", None, Some("n1")), rev(2, "new.rs", Some("n1"), None)];
-        assert_eq!(net_effective_revs(&revs), vec![1, 2]);
+        assert_eq!(effective(&revs), vec![1, 2]);
     }
 
     #[test]
     fn excluded_revisions_still_shape_the_baseline() {
         // The first revision is excluded but its prev hash is the path's starting point.
         let revs = [reverted(rev(1, "a.rs", Some("h0"), Some("h1"))), rev(2, "a.rs", Some("h1"), Some("h0"))];
-        assert!(net_effective_revs(&revs).is_empty());
+        assert!(effective(&revs).is_empty());
     }
 
     #[test]

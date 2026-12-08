@@ -193,7 +193,6 @@ pub fn op_get_recent_failures(
     Ok(format!("## Recent Failures\n{wrapped}"))
 }
 
-
 type RevRow = (
     i64,
     i64,

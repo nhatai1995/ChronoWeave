@@ -468,7 +468,6 @@ fn render_failures_section(
     )))
 }
 
-
 fn render_reverted_section(
     conn: &Connection,
     workspace_id: i64,
