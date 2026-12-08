@@ -3,11 +3,44 @@
 
 use std::collections::HashMap;
 
+/// The failing command's output names the revision's path.
+pub(crate) const TIER_MENTIONED: f64 = 1.0;
+/// Same work session as the failing command, path not named.
+pub(crate) const TIER_SAME_SESSION: f64 = 0.6;
+/// Anything else in the window: kept for recall, ranked last.
+pub(crate) const TIER_OTHER: f64 = 0.3;
+
+/// What a failing command tells about which revisions likely matter to it.
+pub(crate) struct FailContext {
+    /// Normalized paths named in the command's errors and output.
+    pub mentioned: Vec<String>,
+    pub session_id: Option<i64>,
+}
+
+/// True when a path named in output refers to a stored revision path (either may be partial).
+pub(crate) fn path_refers_to(rel_path: &str, mentioned: &str) -> bool {
+    rel_path == mentioned
+        || rel_path.ends_with(&format!("/{mentioned}"))
+        || mentioned.ends_with(&format!("/{rel_path}"))
+}
+
+/// Confidence of a `revision -> failing command` link (`EDITED_BEFORE`, `FIXED_BY`).
+pub(crate) fn rev_tier(rel_path: &str, rev_session: Option<i64>, fail: &FailContext) -> f64 {
+    if fail.mentioned.iter().any(|m| path_refers_to(rel_path, m)) {
+        TIER_MENTIONED
+    } else if rev_session.is_some() && rev_session == fail.session_id {
+        TIER_SAME_SESSION
+    } else {
+        TIER_OTHER
+    }
+}
+
 /// A revision between a failing command and the command that later passed, in `seq` order.
 #[derive(Debug, Clone)]
 pub(crate) struct FixCandidate {
     pub id: i64,
     pub rel_path: String,
+    pub session_id: Option<i64>,
     pub prev_blob_hash: Option<String>,
     pub new_blob_hash: Option<String>,
     /// Undone by a later revert, or written by a command (`PRODUCED_BY`): never a fix itself.
@@ -42,6 +75,7 @@ mod tests {
         FixCandidate {
             id,
             rel_path: path.to_string(),
+            session_id: None,
             prev_blob_hash: prev.map(str::to_string),
             new_blob_hash: new.map(str::to_string),
             excluded: false,
@@ -94,5 +128,23 @@ mod tests {
         // The first revision is excluded but its prev hash is the path's starting point.
         let revs = [reverted(rev(1, "a.rs", Some("h0"), Some("h1"))), rev(2, "a.rs", Some("h1"), Some("h0"))];
         assert!(net_effective_revs(&revs).is_empty());
+    }
+
+    #[test]
+    fn tiers_rank_named_paths_then_session_then_the_rest() {
+        let fail = FailContext { mentioned: vec!["src/app.js".into(), "lib.rs".into()], session_id: Some(7) };
+        assert_eq!(rev_tier("web/src/app.js", Some(1), &fail), TIER_MENTIONED);
+        assert_eq!(rev_tier("crates/core/lib.rs", None, &fail), TIER_MENTIONED);
+        assert_eq!(rev_tier("src/other.js", Some(7), &fail), TIER_SAME_SESSION);
+        assert_eq!(rev_tier("src/other.js", Some(1), &fail), TIER_OTHER);
+        // No session on either side is not "the same session".
+        let detached = FailContext { mentioned: Vec::new(), session_id: None };
+        assert_eq!(rev_tier("src/other.js", None, &detached), TIER_OTHER);
+    }
+
+    #[test]
+    fn partial_paths_match_only_on_segment_boundaries() {
+        assert!(path_refers_to("src/app.js", "app.js"));
+        assert!(!path_refers_to("src/myapp.js", "app.js"));
     }
 }

@@ -135,10 +135,12 @@ fn every_variant_builds_exactly_its_expected_edges() {
         assert_eq!(e.recall, 1.0, "{relation}");
         assert_eq!(e.correctly_missed, e.miss_by_design, "{relation}");
         assert_eq!(e.unexpected_hit, 0, "{relation}");
-        // Baseline: cw-core writes one flat confidence per relation, so the top tier is the whole set.
+        // The planted failure names its file, so the ideal link is always in the top tier.
         assert_eq!(e.top_tier_hit, 1.0, "{relation}");
-        assert!((e.top_tier_precision - e.mean_precision).abs() < 1e-9, "{relation}");
+        assert!(e.top_tier_precision >= e.mean_precision, "{relation}");
     }
+    // Real edits before a failure rank below the planted file the failure names.
+    assert_eq!(q.edges["EDITED_BEFORE"].top_tier_precision, 1.0);
     let fixed_rev = &q.edges["FIXED_BY_rev"];
     // Net diff: a true revert brings the file back to its pre-failure content, so it is no fixer.
     // A near revert (one byte off H0) is a real change and stays linked.

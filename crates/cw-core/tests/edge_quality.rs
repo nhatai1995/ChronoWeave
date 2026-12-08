@@ -26,9 +26,14 @@ impl Fx {
 
     /// Records `path` going from `prev` to `new` content hashes at `T0 + at`.
     fn rev(&mut self, path: &str, hashes: (Option<&str>, Option<&str>), at: i64) -> i64 {
+        self.rev_in(Some(self.session), path, hashes, at)
+    }
+
+    /// Like `rev`, but by a writer outside the agent session (`None` = daemon / external edit).
+    fn rev_in(&mut self, session: Option<i64>, path: &str, hashes: (Option<&str>, Option<&str>), at: i64) -> i64 {
         let rev = NewFileRevision {
             workspace_id: self.ws,
-            session_id: Some(self.session),
+            session_id: session,
             source: "claude-code",
             agent_session_id: Some("s1"),
             rel_path: path,
@@ -75,12 +80,25 @@ impl Fx {
         rows.collect::<Result<_, _>>().unwrap()
     }
 
+    fn confidence(&self, rev: i64, fail_cmd: i64, relation: &str) -> f64 {
+        self.conn
+            .query_row(
+                "SELECT confidence FROM causal_links
+                 WHERE source_type = 'file_rev' AND source_id = ?1 AND target_type = 'cmd'
+                   AND target_id = ?2 AND relation = ?3",
+                params![rev, fail_cmd, relation],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
     fn status(&self, cmd: i64) -> String {
         self.conn.query_row("SELECT status FROM command_runs WHERE id = ?1", params![cmd], |r| r.get(0)).unwrap()
     }
 }
 
-const FAIL_OUT: &str = "FAIL src/app.test.js\nAssertionError: expected 1 to equal 2\n";
+/// Paths are only extracted with a line number (`path:line`), as real runners print them.
+const FAIL_OUT: &str = "FAIL src/app.test.js\nAssertionError: expected 1 to equal 2\n    at src/app.test.js:3:5\n";
 
 #[test]
 fn revert_to_baseline_then_fix_links_only_the_fix() {
@@ -106,4 +124,32 @@ fn edits_that_cancel_out_resolve_without_rev_links() {
     assert_eq!(pass.marked_flaky_id, None);
     assert_eq!(pass.fixed_command_ids, vec![fail.id]);
     assert_eq!(fx.status(fail.id), "resolved");
+}
+
+#[test]
+fn fix_links_are_tiered_but_never_dropped_for_an_unnamed_path() {
+    let mut fx = Fx::new();
+    // The error names src/app.test.js; the fix lands in src/app.js (a different file).
+    let fail = fx.cmd(1, FAIL_OUT, 0);
+    let named = fx.rev("src/app.test.js", (Some("t0"), Some("t1")), 100);
+    let fix = fx.rev("src/app.js", (Some("h0"), Some("h1")), 200);
+    let external = fx.rev_in(None, "README.md", (Some("r0"), Some("r1")), 300);
+    fx.cmd(0, "ok\n", 400);
+    assert_eq!(fx.rev_sources(fail.id, "FIXED_BY"), vec![named, fix, external]);
+    assert_eq!(fx.confidence(named, fail.id, "FIXED_BY"), 1.0);
+    assert_eq!(fx.confidence(fix, fail.id, "FIXED_BY"), 0.6);
+    assert_eq!(fx.confidence(external, fail.id, "FIXED_BY"), 0.3);
+}
+
+#[test]
+fn edited_before_links_are_tiered_by_the_failing_output() {
+    let mut fx = Fx::new();
+    let named = fx.rev("src/app.test.js", (Some("t0"), Some("t1")), 100);
+    let same_session = fx.rev("src/util.js", (Some("u0"), Some("u1")), 200);
+    let external = fx.rev_in(None, "README.md", (Some("r0"), Some("r1")), 300);
+    let fail = fx.cmd(1, FAIL_OUT, 400);
+    assert_eq!(fx.rev_sources(fail.id, "EDITED_BEFORE"), vec![named, same_session, external]);
+    assert_eq!(fx.confidence(named, fail.id, "EDITED_BEFORE"), 1.0);
+    assert_eq!(fx.confidence(same_session, fail.id, "EDITED_BEFORE"), 0.6);
+    assert_eq!(fx.confidence(external, fail.id, "EDITED_BEFORE"), 0.3);
 }

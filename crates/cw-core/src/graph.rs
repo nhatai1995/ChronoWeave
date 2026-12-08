@@ -10,7 +10,7 @@ use crate::db::{
     allocate_seq_in_tx, normalize_rel_path, record_file_revision, record_file_revision_in_tx,
     with_immediate_tx, NewFileRevision, RecordedRevision,
 };
-use crate::edge_rank::{net_effective_revs, FixCandidate};
+use crate::edge_rank::{net_effective_revs, path_refers_to, rev_tier, FailContext, FixCandidate};
 use crate::extractor::{extract_errors, extract_mentioned_paths, format_extracted_errors};
 use crate::git::{
     head_tail_excerpt, is_cwignored, read_cwignore, read_head_baseline_filtered_capped,
@@ -356,19 +356,17 @@ pub fn record_command_run_with_status(
             run.started_at,
             effective_ended_at,
         )?;
+        let mention_text = mention_text(extracted_errors.as_deref(), &output_excerpt);
+        let ctx = fail_context(&mention_text, run.session_id);
         link_edited_before(
             tx,
             run.workspace_id,
             cmd_id,
             &command_fingerprint,
-            run.started_at,
-            effective_ended_at,
+            (run.started_at, effective_ended_at),
+            &ctx,
         )?;
 
-        let mention_text = match &extracted_errors {
-            Some(err) if !err.is_empty() => format!("{err}\n{output_excerpt}"),
-            _ => output_excerpt.clone(),
-        };
         link_mentioned_in_output(
             tx,
             run.workspace_id,
@@ -492,8 +490,8 @@ fn link_edited_before(
     workspace_id: i64,
     cmd_id: i64,
     command_fingerprint: &str,
-    started_at: i64,
-    ended_at: i64,
+    (started_at, ended_at): (i64, i64),
+    ctx: &FailContext,
 ) -> rusqlite::Result<()> {
     let last_ok: Option<(i64, i64)> = tx
         .query_row(
@@ -513,9 +511,9 @@ fn link_edited_before(
         None => (0, min_window),
     };
 
-    let rev_ids: Vec<i64> = {
+    let revs: Vec<(i64, String, Option<i64>)> = {
         let mut stmt = tx.prepare(
-            "SELECT id FROM file_revisions r
+            "SELECT id, rel_path, session_id FROM file_revisions r
              WHERE r.workspace_id = ?1
                AND r.seq > ?2
                AND r.created_at >= ?3 AND r.created_at <= ?4
@@ -526,12 +524,15 @@ fn link_edited_before(
                )",
         )?;
         let rows = stmt
-            .query_map(params![workspace_id, after_seq, since, started_at], |r| r.get(0))?
+            .query_map(params![workspace_id, after_seq, since, started_at], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         rows
     };
 
-    for rev_id in rev_ids {
+    for (rev_id, rel_path, rev_session) in revs {
+        let confidence = rev_tier(&rel_path, rev_session, ctx);
         insert_causal_link(
             tx,
             workspace_id,
@@ -540,11 +541,27 @@ fn link_edited_before(
             "cmd",
             cmd_id,
             "EDITED_BEFORE",
-            0.8,
+            confidence,
             ended_at,
         )?;
     }
     Ok(())
+}
+
+/// Errors first, then the output excerpt: the text paths are extracted from.
+fn mention_text(extracted_errors: Option<&str>, output_excerpt: &str) -> String {
+    match extracted_errors {
+        Some(err) if !err.is_empty() => format!("{err}\n{output_excerpt}"),
+        _ => output_excerpt.to_string(),
+    }
+}
+
+fn fail_context(mention_text: &str, session_id: Option<i64>) -> FailContext {
+    let mentioned = extract_mentioned_paths(mention_text)
+        .iter()
+        .map(|p| normalize_rel_path(p))
+        .collect();
+    FailContext { mentioned, session_id }
 }
 
 fn link_mentioned_in_output(
@@ -581,7 +598,7 @@ fn link_mentioned_in_output(
         let norm = normalize_rel_path(&raw_path);
         if let Some((rev_id, _, rev_session, rev_at)) = known_revs
             .iter()
-            .find(|(_, rel, _, _)| rel == &norm || rel.ends_with(&format!("/{norm}")) || norm.ends_with(&format!("/{rel}")))
+            .find(|(_, rel, _, _)| path_refers_to(rel, &norm))
         {
             if linked_targets.contains(rev_id) {
                 continue;
@@ -650,22 +667,12 @@ fn resolve_prior_failures(
             String::new()
         },
     };
-    let prev_fail: Option<(i64, i64)> = tx
-        .query_row(
-            "SELECT id, seq FROM command_runs
-             WHERE workspace_id = ?1
-               AND (command_fingerprint = ?2 OR (?3 != '' AND command_fingerprint LIKE ?3 ESCAPE '\\'))
-               AND id != ?4 AND status = 'failed'
-             ORDER BY id DESC LIMIT 1",
-            params![workspace_id, m.fingerprint, &m.like_pat, cmd_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let Some((prev_fail_id, prev_fail_seq)) = prev_fail else {
+    let Some(prev_fail) = find_prev_fail(tx, &m)? else {
         return Ok((Vec::new(), None));
     };
+    let prev_fail_id = prev_fail.id;
 
-    let candidates = fix_candidate_revs(tx, workspace_id, prev_fail_seq, cmd_seq)?;
+    let candidates = fix_candidate_revs(tx, workspace_id, prev_fail.seq, cmd_seq)?;
     // Flaky means nothing was edited in between; edits that cancel out still count as an attempt.
     if candidates.iter().all(|c| c.excluded) {
         tx.execute(
@@ -679,20 +686,49 @@ fn resolve_prior_failures(
     for &fid in &failed_ids {
         insert_causal_link(tx, workspace_id, "cmd", fid, "cmd", cmd_id, "FIXED_BY", 1.0, ended_at)?;
     }
-    for rev_id in net_effective_revs(&candidates) {
+    let effective = net_effective_revs(&candidates);
+    for c in candidates.iter().filter(|c| effective.contains(&c.id)) {
         insert_causal_link(
             tx,
             workspace_id,
             "file_rev",
-            rev_id,
+            c.id,
             "cmd",
             prev_fail_id,
             "FIXED_BY",
-            1.0,
+            rev_tier(&c.rel_path, c.session_id, &prev_fail.ctx),
             ended_at,
         )?;
     }
     Ok((failed_ids, None))
+}
+
+/// The newest failure this pass resolves.
+struct PrevFail {
+    id: i64,
+    seq: i64,
+    ctx: FailContext,
+}
+
+/// `id, seq, session_id, extracted_errors, output_excerpt` of a failed command.
+type PrevFailRow = (i64, i64, Option<i64>, Option<String>, Option<String>);
+
+fn find_prev_fail(tx: &Transaction<'_>, m: &FailMatch<'_>) -> rusqlite::Result<Option<PrevFail>> {
+    let row: Option<PrevFailRow> = tx
+        .query_row(
+            "SELECT id, seq, session_id, extracted_errors, output_excerpt FROM command_runs
+             WHERE workspace_id = ?1
+               AND (command_fingerprint = ?2 OR (?3 != '' AND command_fingerprint LIKE ?3 ESCAPE '\\'))
+               AND id != ?4 AND status = 'failed'
+             ORDER BY id DESC LIMIT 1",
+            params![m.workspace_id, m.fingerprint, &m.like_pat, m.cmd_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    Ok(row.map(|(id, seq, session_id, errors, excerpt)| {
+        let text = mention_text(errors.as_deref(), excerpt.as_deref().unwrap_or(""));
+        PrevFail { id, seq, ctx: fail_context(&text, session_id) }
+    }))
 }
 
 /// Every revision strictly between two command seqs, in order, flagged when it cannot be a fix.
@@ -703,7 +739,7 @@ fn fix_candidate_revs(
     before_seq: i64,
 ) -> rusqlite::Result<Vec<FixCandidate>> {
     let mut stmt = tx.prepare(
-        "SELECT r.id, r.rel_path, r.prev_blob_hash, r.new_blob_hash,
+        "SELECT r.id, r.rel_path, r.session_id, r.prev_blob_hash, r.new_blob_hash,
                 r.reverted_by_rev_id IS NOT NULL OR EXISTS (
                     SELECT 1 FROM causal_links l
                     WHERE l.workspace_id = ?1 AND l.source_type = 'file_rev'
@@ -717,9 +753,10 @@ fn fix_candidate_revs(
         Ok(FixCandidate {
             id: r.get(0)?,
             rel_path: r.get(1)?,
-            prev_blob_hash: r.get(2)?,
-            new_blob_hash: r.get(3)?,
-            excluded: r.get(4)?,
+            session_id: r.get(2)?,
+            prev_blob_hash: r.get(3)?,
+            new_blob_hash: r.get(4)?,
+            excluded: r.get(5)?,
         })
     })?;
     rows.collect()
