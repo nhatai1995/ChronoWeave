@@ -1,6 +1,7 @@
 //! Which revisions become `FIXED_BY` / `EDITED_BEFORE` sources, and with what confidence.
 
 use cw_core::db::{init_db, open_db, record_file_revision, register_workspace, NewFileRevision};
+use cw_core::extractor::extract_mentioned_paths;
 use cw_core::graph::{record_command_run, upsert_session, NewCommandRun, RecordedCommand};
 use cw_core::query::linked_files_for_cmd;
 use rusqlite::{params, Connection};
@@ -98,7 +99,6 @@ impl Fx {
     }
 }
 
-/// Paths are only extracted with a line number (`path:line`), as real runners print them.
 const FAIL_OUT: &str = "FAIL src/app.test.js\nAssertionError: expected 1 to equal 2\n    at src/app.test.js:3:5\n";
 
 #[test]
@@ -153,6 +153,29 @@ fn edited_before_links_are_tiered_by_the_failing_output() {
     assert_eq!(fx.confidence(named, fail.id, "EDITED_BEFORE"), 1.0);
     assert_eq!(fx.confidence(same_session, fail.id, "EDITED_BEFORE"), 0.6);
     assert_eq!(fx.confidence(external, fail.id, "EDITED_BEFORE"), 0.3);
+}
+
+#[test]
+fn runner_fail_lines_without_a_line_number_name_the_file() {
+    let outputs = [
+        ("src/app.test.js", "FAIL src/app.test.js (5.1 s)\n  ● math › adds\n\n    expect(received).toBe(expected)\n"),
+        ("src/app.test.ts", " FAIL  src/app.test.ts > math > adds\nAssertionError: expected 1 to be 2\n"),
+        ("tests/test_app.py", "FAILED tests/test_app.py::test_add - assert 1 == 2\n"),
+    ];
+    for (path, output) in outputs {
+        let mut fx = Fx::new();
+        let named = fx.rev_in(None, path, (Some("t0"), Some("t1")), 100);
+        let fail = fx.cmd(1, output, 400);
+        assert_eq!(fx.confidence(named, fail.id, "EDITED_BEFORE"), 1.0, "{output}");
+    }
+}
+
+#[test]
+fn go_fail_lines_name_a_package_not_a_file() {
+    let output = "--- FAIL: TestAdd (0.00s)\nFAIL\tgithub.com/acme/app/pkg\t0.012s\nFAIL\n";
+    assert!(extract_mentioned_paths(output).is_empty());
+    // A bare `FAIL` line must not reach into the next line for a path.
+    assert!(extract_mentioned_paths("FAIL\n  notes.txt\n").is_empty());
 }
 
 #[test]

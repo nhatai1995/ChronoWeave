@@ -224,3 +224,7 @@ Rủi ro / đã cân nhắc & loại bỏ:
   - 3 `revert_rev` còn lại đều là biến thể `near_revert` (lệch H0 một byte). Đây là thay đổi thật nên được giữ, đúng luật.
   - `causal_links` giảm 31: 27 cạnh ở episode planted, 4 ở các cửa sổ có rev thật cũng quay về baseline.
 - **Giới hạn:** output lỗi planted luôn nhắc path planted, nên tier 1,0 chắc chắn thắng trên bench. Vì vậy cần test cw-core cho ca sửa ở file khác (`tests/edge_quality.rs`). Bộ trích path chỉ nhận dạng `path:line`. Dòng `FAIL src/x.test.js` không có số dòng thì không được tính là "nhắc".
+
+## Trích path từ dòng FAIL/FAILED (2026-12-08)
+- Bỏ bước 4 (siết prefix fingerprint): 3 ca noise có đuôi là filter test `epN`, luật "filter thì cho, flag thì chặn" vẫn cho giải, và giải như vậy là đúng ngữ nghĩa. Bench không đo được.
+- Thay vào: `extract_mentioned_paths` nhận dạng `FAIL <file>` (jest/vitest) và `FAILED <file>::<test>` (pytest) khi không có số dòng, để tier 1,0 đúng với output thật. Test ở `tests/edge_quality.rs`. Smoke `fail-path-a` trùng `edge-tier-a` (đúng dự kiến). Review `reviews/2026-12-08_review_fail-path.md`.

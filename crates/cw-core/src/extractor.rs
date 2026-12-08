@@ -68,7 +68,13 @@ pub fn extract_mentioned_paths(text: &str) -> Vec<String> {
     static PAREN_RE: OnceLock<Regex> = OnceLock::new();
     static PY_RE: OnceLock<Regex> = OnceLock::new();
     static COLON_RE: OnceLock<Regex> = OnceLock::new();
+    static FAIL_LINE_RE: OnceLock<Regex> = OnceLock::new();
 
+    // Jest/vitest `FAIL <file>` and pytest `FAILED <file>::<test>` name the file without a line.
+    let fail_line_re = FAIL_LINE_RE.get_or_init(|| {
+        Regex::new(r"(?m)^[ \t]*FAIL(?:ED)?[ \t]+([A-Za-z0-9_./\\\-]+\.[A-Za-z0-9]{1,8})(?:::|\s|$)")
+            .expect("valid fail line regex")
+    });
     let arrow_re = ARROW_RE.get_or_init(|| {
         Regex::new(r"-->\s*([^\s:]+):\d+:\d+").expect("valid arrow path regex")
     });
@@ -83,7 +89,7 @@ pub fn extract_mentioned_paths(text: &str) -> Vec<String> {
     });
 
     let mut refs = Vec::new();
-    for re in [arrow_re, paren_re, py_re, colon_re] {
+    for re in [fail_line_re, arrow_re, paren_re, py_re, colon_re] {
         for caps in re.captures_iter(text) {
             if let Some(m) = caps.get(1) {
                 let norm = normalize_extracted_path(m.as_str());
