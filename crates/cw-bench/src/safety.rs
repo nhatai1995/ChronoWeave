@@ -62,6 +62,9 @@ fn comparable_components(path: &Path) -> Vec<String> {
             if cfg!(windows) {
                 // Windows drops trailing dots/spaces when it creates `name.`, so compare without them.
                 text.trim_end_matches(['.', ' ']).to_lowercase()
+            } else if cfg!(target_os = "macos") {
+                // APFS is case-insensitive by default; on a case-sensitive volume this only refuses more.
+                text.to_lowercase()
             } else {
                 text
             }
@@ -433,9 +436,9 @@ mod tests {
         assert!(guard.check_scratch(&tmp.path().join("data-bench")).is_ok());
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
-    fn ac_safe_01_comparison_ignores_case_on_windows() {
+    fn ac_safe_01_comparison_ignores_case_on_windows_and_macos() {
         let tmp = tempfile::tempdir().expect("tmp");
         let guard = guard_with(&tmp.path().join("Data"), false);
         let upper = PathBuf::from(tmp.path().display().to_string().to_uppercase()).join("DATA").join("x");
