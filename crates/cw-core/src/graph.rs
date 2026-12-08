@@ -10,6 +10,7 @@ use crate::db::{
     allocate_seq_in_tx, normalize_rel_path, record_file_revision, record_file_revision_in_tx,
     with_immediate_tx, NewFileRevision, RecordedRevision,
 };
+use crate::edge_rank::{net_effective_revs, FixCandidate};
 use crate::extractor::{extract_errors, extract_mentioned_paths, format_extracted_errors};
 use crate::git::{
     head_tail_excerpt, is_cwignored, read_cwignore, read_head_baseline_filtered_capped,
@@ -622,6 +623,15 @@ fn prefix_like_pattern(command_fingerprint: &str) -> String {
     format!("{escaped} %")
 }
 
+/// Which earlier failures a passing command resolves: same fingerprint, or a prefix of it.
+struct FailMatch<'a> {
+    workspace_id: i64,
+    cmd_id: i64,
+    fingerprint: &'a str,
+    /// Empty when only the exact fingerprint may match.
+    like_pat: String,
+}
+
 fn resolve_prior_failures(
     tx: &Transaction<'_>,
     workspace_id: i64,
@@ -630,13 +640,16 @@ fn resolve_prior_failures(
     command_fingerprint: &str,
     ended_at: i64,
 ) -> rusqlite::Result<(Vec<i64>, Option<i64>)> {
-    let match_prefix = allow_broader_prefix_resolution(command_fingerprint);
-    let like_pat = if match_prefix {
-        prefix_like_pattern(command_fingerprint)
-    } else {
-        String::new()
+    let m = FailMatch {
+        workspace_id,
+        cmd_id,
+        fingerprint: command_fingerprint,
+        like_pat: if allow_broader_prefix_resolution(command_fingerprint) {
+            prefix_like_pattern(command_fingerprint)
+        } else {
+            String::new()
+        },
     };
-
     let prev_fail: Option<(i64, i64)> = tx
         .query_row(
             "SELECT id, seq FROM command_runs
@@ -644,33 +657,17 @@ fn resolve_prior_failures(
                AND (command_fingerprint = ?2 OR (?3 != '' AND command_fingerprint LIKE ?3 ESCAPE '\\'))
                AND id != ?4 AND status = 'failed'
              ORDER BY id DESC LIMIT 1",
-            params![workspace_id, command_fingerprint, &like_pat, cmd_id],
+            params![workspace_id, m.fingerprint, &m.like_pat, cmd_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-
     let Some((prev_fail_id, prev_fail_seq)) = prev_fail else {
         return Ok((Vec::new(), None));
     };
 
-    let intervening_revs: Vec<i64> = {
-        let mut stmt = tx.prepare(
-            "SELECT id FROM file_revisions r
-             WHERE r.workspace_id = ?1 AND r.seq > ?2 AND r.seq < ?3
-               AND r.reverted_by_rev_id IS NULL
-               AND NOT EXISTS (
-                   SELECT 1 FROM causal_links l
-                   WHERE l.workspace_id = ?1 AND l.source_type = 'file_rev'
-                     AND l.source_id = r.id AND l.relation = 'PRODUCED_BY'
-               )",
-        )?;
-        let rows = stmt
-            .query_map(params![workspace_id, prev_fail_seq, cmd_seq], |r| r.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
-    };
-
-    if intervening_revs.is_empty() {
+    let candidates = fix_candidate_revs(tx, workspace_id, prev_fail_seq, cmd_seq)?;
+    // Flaky means nothing was edited in between; edits that cancel out still count as an attempt.
+    if candidates.iter().all(|c| c.excluded) {
         tx.execute(
             "UPDATE command_runs SET status = 'resolved_flaky' WHERE id = ?1",
             params![prev_fail_id],
@@ -678,43 +675,11 @@ fn resolve_prior_failures(
         return Ok((Vec::new(), Some(prev_fail_id)));
     }
 
-    let failed_ids: Vec<i64> = {
-        let mut stmt = tx.prepare(
-            "SELECT id FROM command_runs
-             WHERE workspace_id = ?1
-               AND (command_fingerprint = ?2 OR (?3 != '' AND command_fingerprint LIKE ?3 ESCAPE '\\'))
-               AND id != ?4 AND status = 'failed'",
-        )?;
-        let rows = stmt
-            .query_map(params![workspace_id, command_fingerprint, &like_pat, cmd_id], |r| {
-                r.get(0)
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
-    };
-
-    tx.execute(
-        "UPDATE command_runs SET status = 'resolved'
-         WHERE workspace_id = ?1
-           AND (command_fingerprint = ?2 OR (?3 != '' AND command_fingerprint LIKE ?3 ESCAPE '\\'))
-           AND id != ?4 AND status = 'failed'",
-        params![workspace_id, command_fingerprint, &like_pat, cmd_id],
-    )?;
-
+    let failed_ids = mark_failures_resolved(tx, &m)?;
     for &fid in &failed_ids {
-        insert_causal_link(
-            tx,
-            workspace_id,
-            "cmd",
-            fid,
-            "cmd",
-            cmd_id,
-            "FIXED_BY",
-            1.0,
-            ended_at,
-        )?;
+        insert_causal_link(tx, workspace_id, "cmd", fid, "cmd", cmd_id, "FIXED_BY", 1.0, ended_at)?;
     }
-    for rev_id in intervening_revs {
+    for rev_id in net_effective_revs(&candidates) {
         insert_causal_link(
             tx,
             workspace_id,
@@ -727,8 +692,61 @@ fn resolve_prior_failures(
             ended_at,
         )?;
     }
-
     Ok((failed_ids, None))
+}
+
+/// Every revision strictly between two command seqs, in order, flagged when it cannot be a fix.
+fn fix_candidate_revs(
+    tx: &Transaction<'_>,
+    workspace_id: i64,
+    after_seq: i64,
+    before_seq: i64,
+) -> rusqlite::Result<Vec<FixCandidate>> {
+    let mut stmt = tx.prepare(
+        "SELECT r.id, r.rel_path, r.prev_blob_hash, r.new_blob_hash,
+                r.reverted_by_rev_id IS NOT NULL OR EXISTS (
+                    SELECT 1 FROM causal_links l
+                    WHERE l.workspace_id = ?1 AND l.source_type = 'file_rev'
+                      AND l.source_id = r.id AND l.relation = 'PRODUCED_BY'
+                )
+         FROM file_revisions r
+         WHERE r.workspace_id = ?1 AND r.seq > ?2 AND r.seq < ?3
+         ORDER BY r.seq",
+    )?;
+    let rows = stmt.query_map(params![workspace_id, after_seq, before_seq], |r| {
+        Ok(FixCandidate {
+            id: r.get(0)?,
+            rel_path: r.get(1)?,
+            prev_blob_hash: r.get(2)?,
+            new_blob_hash: r.get(3)?,
+            excluded: r.get(4)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// Marks every matching failure `resolved` and returns their ids.
+fn mark_failures_resolved(tx: &Transaction<'_>, m: &FailMatch<'_>) -> rusqlite::Result<Vec<i64>> {
+    let failed_ids: Vec<i64> = {
+        let mut stmt = tx.prepare(
+            "SELECT id FROM command_runs
+             WHERE workspace_id = ?1
+               AND (command_fingerprint = ?2 OR (?3 != '' AND command_fingerprint LIKE ?3 ESCAPE '\\'))
+               AND id != ?4 AND status = 'failed'",
+        )?;
+        let rows = stmt
+            .query_map(params![m.workspace_id, m.fingerprint, &m.like_pat, m.cmd_id], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    tx.execute(
+        "UPDATE command_runs SET status = 'resolved'
+         WHERE workspace_id = ?1
+           AND (command_fingerprint = ?2 OR (?3 != '' AND command_fingerprint LIKE ?3 ESCAPE '\\'))
+           AND id != ?4 AND status = 'failed'",
+        params![m.workspace_id, m.fingerprint, &m.like_pat, m.cmd_id],
+    )?;
+    Ok(failed_ids)
 }
 
 #[allow(clippy::too_many_arguments)]

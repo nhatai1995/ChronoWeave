@@ -1,0 +1,109 @@
+//! Which revisions become `FIXED_BY` / `EDITED_BEFORE` sources, and with what confidence.
+
+use cw_core::db::{init_db, open_db, record_file_revision, register_workspace, NewFileRevision};
+use cw_core::graph::{record_command_run, upsert_session, NewCommandRun, RecordedCommand};
+use rusqlite::{params, Connection};
+use tempfile::TempDir;
+
+const T0: i64 = 5_000_000;
+
+struct Fx {
+    _dir: TempDir,
+    conn: Connection,
+    ws: i64,
+    session: i64,
+}
+
+impl Fx {
+    fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        let mut conn = open_db(&dir.path().join("graph.db")).unwrap();
+        init_db(&mut conn).unwrap();
+        let ws = register_workspace(&mut conn, "d:/repo/edges", Some("main"), 1000).unwrap();
+        let session = upsert_session(&mut conn, ws, Some("claude-code"), Some("s1"), Some("main"), 1000).unwrap();
+        Self { _dir: dir, conn, ws, session }
+    }
+
+    /// Records `path` going from `prev` to `new` content hashes at `T0 + at`.
+    fn rev(&mut self, path: &str, hashes: (Option<&str>, Option<&str>), at: i64) -> i64 {
+        let rev = NewFileRevision {
+            workspace_id: self.ws,
+            session_id: Some(self.session),
+            source: "claude-code",
+            agent_session_id: Some("s1"),
+            rel_path: path,
+            prev_blob_hash: hashes.0,
+            new_blob_hash: hashes.1,
+            lines_added: 1,
+            lines_removed: 1,
+            event_kind: "modify",
+            created_at: T0 + at,
+        };
+        record_file_revision(&mut self.conn, &rev).unwrap().id
+    }
+
+    /// Runs `npm test` at `T0 + at` (10 ms long) with the given exit code and output.
+    fn cmd(&mut self, exit_code: i32, output: &str, at: i64) -> RecordedCommand {
+        let run = NewCommandRun {
+            workspace_id: self.ws,
+            session_id: Some(self.session),
+            source: "claude-code",
+            agent_session_id: Some("s1"),
+            shell_session_id: None,
+            command_raw: "npm test",
+            cwd: "d:/repo/edges",
+            exit_code: Some(exit_code),
+            started_at: T0 + at,
+            ended_at: Some(T0 + at + 10),
+            duration_ms: 10,
+            raw_output: output,
+        };
+        record_command_run(&mut self.conn, &run).unwrap()
+    }
+
+    /// Revision ids linked to `fail_cmd` by `relation`, ascending.
+    fn rev_sources(&self, fail_cmd: i64, relation: &str) -> Vec<i64> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT source_id FROM causal_links
+                 WHERE workspace_id = ?1 AND source_type = 'file_rev' AND target_type = 'cmd'
+                   AND target_id = ?2 AND relation = ?3 ORDER BY source_id",
+            )
+            .unwrap();
+        let rows = stmt.query_map(params![self.ws, fail_cmd, relation], |r| r.get(0)).unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    }
+
+    fn status(&self, cmd: i64) -> String {
+        self.conn.query_row("SELECT status FROM command_runs WHERE id = ?1", params![cmd], |r| r.get(0)).unwrap()
+    }
+}
+
+const FAIL_OUT: &str = "FAIL src/app.test.js\nAssertionError: expected 1 to equal 2\n";
+
+#[test]
+fn revert_to_baseline_then_fix_links_only_the_fix() {
+    let mut fx = Fx::new();
+    let fail = fx.cmd(1, FAIL_OUT, 0);
+    let _attempt = fx.rev("src/app.js", (Some("h0"), Some("h1")), 100);
+    let _revert = fx.rev("src/app.js", (Some("h1"), Some("h0")), 200);
+    let fix = fx.rev("src/app.js", (Some("h0"), Some("h2")), 300);
+    fx.cmd(0, "ok\n", 400);
+    assert_eq!(fx.rev_sources(fail.id, "FIXED_BY"), vec![fix]);
+    assert_eq!(fx.status(fail.id), "resolved");
+}
+
+#[test]
+fn edits_that_cancel_out_resolve_without_rev_links() {
+    let mut fx = Fx::new();
+    let fail = fx.cmd(1, FAIL_OUT, 0);
+    fx.rev("src/app.js", (Some("h0"), Some("h1")), 100);
+    fx.rev("src/app.js", (Some("h1"), Some("h0")), 200);
+    let pass = fx.cmd(0, "ok\n", 300);
+    assert!(fx.rev_sources(fail.id, "FIXED_BY").is_empty());
+    // Decision Q9: an edit was attempted, so this is not flaky.
+    assert_eq!(pass.marked_flaky_id, None);
+    assert_eq!(pass.fixed_command_ids, vec![fail.id]);
+    assert_eq!(fx.status(fail.id), "resolved");
+}

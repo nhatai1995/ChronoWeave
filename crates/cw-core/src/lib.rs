@@ -3,6 +3,7 @@ pub mod checkpoint;
 pub mod compiler;
 pub mod config;
 pub mod db;
+mod edge_rank;
 pub mod extension;
 pub mod extractor;
 mod fts;

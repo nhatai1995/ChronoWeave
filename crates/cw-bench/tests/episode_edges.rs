@@ -140,7 +140,11 @@ fn every_variant_builds_exactly_its_expected_edges() {
         assert!((e.top_tier_precision - e.mean_precision).abs() < 1e-9, "{relation}");
     }
     let fixed_rev = &q.edges["FIXED_BY_rev"];
-    assert_eq!(fixed_rev.extras.get("revert_rev").copied(), Some(fixed_rev.found), "revert rev is linked as a fixer too");
+    // Net diff: a true revert brings the file back to its pre-failure content, so it is no fixer.
+    // A near revert (one byte off H0) is a real change and stays linked.
+    let near_reverts = runner.truths.iter().filter(|t| t.variant == Variant::NearRevert && t.expected.fixed_by).count() as u64;
+    assert!(near_reverts > 0, "fixture must cover near reverts");
+    assert_eq!(fixed_rev.extras.get("revert_rev").copied().unwrap_or(0), near_reverts, "only near reverts stay linked as fixers");
     // Generic phrase is shared by every planted failure: recency ranking keeps only the newest 10.
     assert_eq!(q.generic.recall_at_10, 10.0 / 40.0);
     assert!(q.fail_resolved_by_other.is_empty());
