@@ -151,7 +151,7 @@ fn ac_safe_05_ac_safe_06_ac_safe_12_replays_fixture_deterministically_without_to
     assert_eq!(r1["event_stream_hash"], r2["event_stream_hash"]);
     assert_eq!(r1["db_row_counts"], r2["db_row_counts"]);
     assert_eq!(corpus["segments"], r2["corpora"][0]["segments"]);
-    assert!(out1.join("summary.md").exists());
+    assert_tables_aligned(&fs::read_to_string(out1.join("summary.md")).expect("summary.md"));
     assert_no_corpus_leak(&fx, &out1, &head_before);
 
     // Read the index mtime before any `git status` here: status may refresh (rewrite) the index itself.
@@ -185,6 +185,22 @@ fn deciles_follow_the_estimate_and_carry_probes_and_a_final_checkpoint() {
 }
 
 /// AC-SAFE-12: results carry aggregates only — no corpus paths, file names, or the private HEAD SHA.
+/// Every markdown table row has as many cells as its header (a short header shifts columns).
+fn assert_tables_aligned(md: &str) {
+    let mut header_cells: Option<usize> = None;
+    for line in md.lines() {
+        if !line.starts_with('|') {
+            header_cells = None;
+            continue;
+        }
+        let cells = line.matches('|').count();
+        match header_cells {
+            None => header_cells = Some(cells),
+            Some(n) => assert_eq!(cells, n, "misaligned table row: {line}"),
+        }
+    }
+}
+
 fn assert_no_corpus_leak(fx: &Fixture, out: &Path, head_sha: &str) {
     for name in ["results.json", "summary.md"] {
         let text = fs::read_to_string(out.join(name)).expect("read output");

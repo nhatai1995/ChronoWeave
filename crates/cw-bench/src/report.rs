@@ -136,7 +136,7 @@ fn render_quality(md: &mut String, c: &crate::replay::CorpusOutcome) {
     for (name, s) in tiers.chain(ages).chain(context).chain(scope_ages) {
         let _ = writeln!(md, "| {name} | {} | {:.2} | {:.2} | {:.2} | {:.2} | {:.1} |", s.queries, s.recall_at_1, s.recall_at_5, s.recall_at_10, s.mrr, s.mean_hits);
     }
-    let _ = writeln!(md, "\n| Edge | expected | recall | exact | mean precision | extras | miss-by-design ok | unexpected |\n|---|---|---|---|---|---|---|---|");
+    let _ = writeln!(md, "\n| Edge | expected | recall | exact | mean precision | top-tier hit | top-tier precision | extras | miss-by-design ok | unexpected |\n|---|---|---|---|---|---|---|---|---|---|");
     for (relation, s) in &q.edges {
         let extras: Vec<String> = s.extras.iter().map(|(k, v)| format!("{k} {v}")).collect();
         let _ = writeln!(md, "| {relation} | {} | {:.2} | {} | {:.2} | {:.2} | {:.2} | {} | {}/{} | {} |", s.expected, s.recall, s.exact, s.mean_precision, s.top_tier_hit, s.top_tier_precision, extras.join(", "), s.correctly_missed, s.miss_by_design, s.unexpected_hit);
